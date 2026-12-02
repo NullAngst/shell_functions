@@ -44,6 +44,7 @@ vcp          : Verbose copy via rsync, skips files that already exist (vcp <src>
 unpack       : Extract archives into their own folders, nested and split sets too (unpack [-k] [-n] [-v] [-r] [-d N] <target>...)
 moveav       : Sort media into images/, videos/, audio/ (moveav [-R] [dir])
 cleandir     : Remove empty folders (cleandir [-r] [dir])
+sort_by_type : Pull files out of subfolders into Category/ext folders like Video/mkv (sort_by_type [-d N] [-n] [-r] [dir])
 shredfile    : shred a file after confirmation, not reliable on SSDs (shredfile <file>)
 shredfolder  : shred every file in a folder, then remove it (shredfolder <dir>)
 ffile        : Forensic file report: stat, hashes, hex, strings, entropy, metadata (ffile <file>)

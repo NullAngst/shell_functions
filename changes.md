@@ -1,5 +1,16 @@
 # Changes
 
+2026.12.01 - New command: sort_by_type
+
+* sort_by_type: pulls files out of the subfolders of a directory into Category/extension folders (Audio, Video, Images, Text, Documents, Archives, Other), like Video/mkv or Audio/flac
+* Depth flag `-d` (default 1, 0 for unlimited), plus `-l` loose files, `-a` hidden files, `-c` copy, `-n` dry run, `-r` remove emptied folders, `-q` quiet
+* Unknown or missing extensions fall back to `file --mime-type`, and go to Other when `file` isn't installed
+* Never overwrites: name clashes get `_1`, `_2`, ... suffixes, and the dry run shows the same names a real run would use
+* Files already inside the category folders are skipped, so a rerun only sorts new files
+* funchelp, README and maintenance.md list the new command
+
+Reasons for changes: moveav only sorts one folder in place. Flattening a folder full of folders and splitting it by type and extension had to be done by hand.
+
 2026.11.25 - media_transcode HDR support
 
 * media_transcode 11: HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 instead of skipped. BT.2020 SDR files are gamut mapped to BT.709
