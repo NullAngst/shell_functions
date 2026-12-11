@@ -1,5 +1,18 @@
 # Changes
 
+2026.12.11 - New command: AppImageContain
+
+* AppImageContain: runs AppImages in a bubblewrap sandbox that sees one folder of yours, which becomes the app's home
+* Unpacks with unsquashfs at the offset the AppImage runtime uses, so nothing from the AppImage runs on the host. Without unsquashfs, or for non-squashfs AppImages, the AppImage's own extractor runs in a sandbox with no network
+* Two profiles: app (screen, sound, GPU) and gaming (adds controllers through /dev/input, hidraw and udev)
+* Network, X11, profile and a menu entry are set per container, from the menu or with `-e NAME key=value`. Network off leaves only loopback
+* No arguments opens a menu to run, add, edit or remove containers
+* `-u` swaps in a new AppImage and keeps everything else. `-d` takes a container off the list and out of the applications menu, then asks before deleting its folder
+* Each container gets its own machine-id, a cleared environment and no D-Bus
+* funchelp, README and maintenance.md list the new command
+
+Reasons for changes: an AppImage runs as you with your whole home folder open to it. Games from small projects get run without anyone auditing them, so now they get a folder of their own and nothing else.
+
 2026.12.10 - media_transcode UX overhaul
 
 * media_transcode 12: options renamed so each says what it does. `--input-dir`, `--larger-than`, `--max-height`, `--bit-depth`, `--give-up-at`, `--output-dir`, `--output-suffix`, `--originals keep|archive|delete`, `--archive-dir`, `--temp-dir`, `--in-progress-dir`, `--gpu-decode`. The README has the full old-to-new table

@@ -49,6 +49,7 @@ A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data
 | `pw_manager.sh` | `pw_manager` | Menu-driven password manager. Vaults are GPG-encrypted tar archives (`.gpg` single password, `.gpg2` two-layer, two passwords), unpacked to RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`) while open. Search, add, and edit entries in a TUI, import/export CSV compatible with Bitwarden and KeePassXC, per-vault locking, rolling backups with a retention period. New vaults are added to the known-vaults list on their own. | `gpg`, `tar`, `gzip`; `python3` for CSV; `wl-copy` (Wayland) or `xclip`/`xsel` (X11) for clipboard |
 | `ripcd.sh` | `ripcd` | Interactive CD ripper. Pulls metadata, composers and cover art from MusicBrainz, supports multi-disc releases, offers to rip a hidden track before track 1, retries bad reads, resumes from the first failed track, writes a rip log, CUE sheet and checksums, and ReplayGain tags on FLAC. | `cdparanoia`, `curl`, `jq`, `eject`, `md5sum`; `flac` and `metaflac`, `lame`, or `oggenc` for the formats you pick |
 | `media_transcode.sh` | `media_transcode` | Batch-shrinks large video to HEVC in MKV, with optional downscaling, on CPU (libx265), NVIDIA (NVENC), or AMD/Intel (VAAPI). HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 (libplacebo on the GPU through Vulkan, or zscale on the CPU), BT.2020 SDR files are gamut mapped to BT.709. `--hdr skip` leaves them alone and logs them instead. No arguments opens a settings screen; flags or a saved profile plus `--yes` run it unattended (cron, systemd). See `media_transcode --help`, which starts with examples. | `ffmpeg`, `ffprobe`, `md5sum`; `flock` if you run more than one instance on the same library; for HDR, an ffmpeg built with libplacebo (plus a working Vulkan driver) or libzimg |
+| `appimage_contain.sh` | `AppImageContain` | Runs AppImages in a bubblewrap sandbox that only sees one folder of yours, which becomes the app's home. `AppImageContain FILE DIR [-p gaming]` makes a container, no arguments opens a menu to run, add, edit or remove one. Network, X11 and a menu entry can be switched per container. See below. | `bwrap`; `unsquashfs` (package `squashfs` or `squashfs-tools`), optional but recommended |
 | `system_update.sh` | `system_update` | Finds the native package manager (apt, dnf, yum, zypper, pacman plus yay/paru for AUR, apk, xbps, emerge, eopkg, or nix), runs its full upgrade, then its cleanup only if the upgrade went through, then updates Flatpak and Snap if they're installed. On read-only-root openSUSE (MicroOS, Aeon, Kalpa) it uses `transactional-update` instead. `-l` / `--log` also appends to `/var/log/system_update.log`. | root |
 | `ufw_tui.sh` | `ufw_tui` | Menu-driven front end for `ufw`: list, add, and remove rules, allow or deny by port (`80/tcp`) or source IP, set default policies, enable/disable/reload, or reset. | `ufw`, root |
 | `use_my_zsh.sh` | `use_my_zsh` | Installs zsh if it's missing, makes it the login shell for you and root, and installs the bundled `zshrc` for both. See below. | root |
@@ -189,6 +190,7 @@ Tone mapping to 8-bit is dithered, but `--bit-depth 10` still gives smoother gra
 | `use_my_zsh` | `~/.zshrc` and `/root/.zshrc` (the old ones kept as `.zshrc.bak-<date>`), `/etc/shells`, and with `-n` the useradd defaults. |
 | `system_update`, `sudo funcupdate` | `/var/log/system_update.log`, only with `-l` / `--log`. |
 | `funcupdate -u` | `~/.local/state/shell_functions/funcupdate.log`, only with `-l` / `--log`. |
+| `AppImageContain` | The container list in `~/.config/appimage_contain/containers/` (respects `$XDG_CONFIG_HOME`), menu entries as `~/.local/share/applications/appimage_contain_NAME.desktop` (respects `$XDG_DATA_HOME`), and in each container folder a `.appimage_contain/` holding the unpacked app, its icon and its machine-id. Whatever the app itself writes stays in its folder. |
 
 Everything else writes only where you point it.
 
@@ -201,6 +203,92 @@ Option A: `find ~/.local/bin -maxdepth 1 -type l -lname "$HOME/.local/lib/shell_
 Option B: `sudo find /usr/local/bin -maxdepth 1 -type l -lname '/usr/local/lib/shell_functions/*' -delete && sudo rm -rf /usr/local/lib/shell_functions`
 
 Both only remove symlinks that point into the install directory, so nothing else in your `bin` gets caught.
+
+## Sandboxing AppImages with AppImageContain
+
+`AppImageContain` runs an AppImage in a bubblewrap sandbox that sees one folder of yours and nothing else. An AppImage normally runs as you, with your whole home folder open to it. I use this for games from people I don't know, since auditing every release isn't realistic.
+
+### Prerequisites
+
+- `bwrap` (bubblewrap). Flatpak already pulls it in on most desktops.
+- `unsquashfs`, so the AppImage can be unpacked without running anything from it. It works without it (see "How it unpacks"), but install it.
+- User namespaces enabled in the kernel, which they are on every mainstream distro.
+
+I'm on Tumbleweed, so in my case `sudo zypper install bubblewrap squashfs`. On Debian and Ubuntu it's `bubblewrap squashfs-tools`, it depends on your system.
+
+### Using it
+
+1. Make a container: `AppImageContain RE-Amped2-v0.6.4-Linux-x64.appimage ~/Games/Re-Amped2 -p gaming`. The folder becomes the app's home, and the container is named after it (`-n` picks another name).
+2. Put anything the app needs into that folder, a disc image, mods, whatever, since it can't see anywhere else.
+3. Run `AppImageContain` for the menu, or `AppImageContain -r Re-Amped2` to start it directly.
+4. Options for the app itself go after `--`: `AppImageContain -r Re-Amped2 -- --install "Amped 2.iso"`. Paths in them are as the app sees them, so a file in the container folder is just `~/name`.
+
+`-m` when making one (or menu entry on in the edit menu) adds it to your applications menu, so it launches like anything else.
+
+The menu, `AppImageContain` with nothing after it:
+
+- a number runs that container, and you come back to the menu when it closes
+- `a` adds one, asking for the file, the folder, the profile, network and a menu entry
+- `e2` edits container 2: flip the profile, network, X11 or menu entry, swap in a new AppImage, or open a shell inside it
+- `d2` removes container 2
+- `q` quits
+
+### Profiles and settings
+
+`app` (the default, or `-a`) gets the screen, sound and GPU. `gaming` (`-p gaming` or `-g`) adds controllers: `/dev/input`, the `hidraw` nodes and udev's device list, which SDL needs to find pads, gyro and rumble.
+
+Change a container without the menu with `-e NAME KEY=VALUE...`, and `-e NAME` alone shows its settings:
+
+| Setting | Values | What it does |
+|---|---|---|
+| `profile` | `app`, `gaming` | Controllers or not |
+| `net` | `on`, `off` | Off gives it a network of its own with nothing in it but loopback: no internet, no LAN, nothing listening on your machine's localhost |
+| `x11` | `on`, `off` | Off means Wayland only |
+| `menu` | `on`, `off` | The applications menu entry |
+
+For example, `AppImageContain -e Re-Amped2 net=off` once a game no longer needs to download anything. The settings live in `~/.config/appimage_contain/containers/NAME.conf`, plain text. If you move a container's folder, fix its `dir=` line there.
+
+`AppImageContain -u NAME new.AppImage` swaps in a new version and leaves everything else in the folder alone, saves included. `-d NAME` takes it off the list and out of the menu, then asks whether to delete the folder too. Say no and the folder stays exactly as it was.
+
+### What the sandbox gets and doesn't
+
+It gets:
+
+- its folder, as its home, read and write, plus the unpacked AppImage at `/opt/app`
+- `/usr`, `/etc` and `/sys` read-only, so system libraries, fonts and GPU drivers work
+- `/dev/dri` (and the NVIDIA device nodes when there are any)
+- the Wayland socket, the X11 socket unless `x11=off`, and the PipeWire and PulseAudio sockets
+- the network unless `net=off`
+- with `gaming`: `/dev/input`, `/dev/hidraw*` and `/run/udev`. `/dev/input` only hands over what your user can already open, which is gamepads, not keyboards.
+
+It doesn't get:
+
+- the rest of your home folder, other drives, `/mnt`, `/media`, or network mounts
+- D-Bus. So no notifications, tray icons, file picker portals, Discord rich presence, GameMode or KWallet. The session bus lets a program ask systemd to start commands outside any sandbox, so it stays out.
+- your environment. It's cleared, and only locale, terminal, display and `SDL_*` variables are passed in, so tokens and the SSH agent don't leak in.
+- your machine-id. Each container gets a random one of its own.
+- a temp folder that lasts. `/tmp` is in RAM and empty on every launch.
+
+### Things to know
+
+DON'T POINT IT AT A FOLDER YOU CARE ABOUT. The app can read, change and delete everything in its folder, and `-d` with a yes deletes the whole thing. Give each app a fresh folder.
+
+- This is namespaces, not a virtual machine. The kernel is shared, so a kernel exploit gets out. It stops an app from casually reading your files, which is the common case.
+- Either sound socket also lets the app record from your microphone.
+- Any X11 client can read the keystrokes and screen of other X11 windows. On a Wayland desktop that means other XWayland apps. If the app runs on Wayland, turn X11 off. SDL2 games use X11 by default; `SDL_VIDEODRIVER=wayland AppImageContain -r NAME` tries Wayland instead.
+- With the network on, the app can also reach services on your machine's localhost and Unix sockets in the abstract namespace. `net=off` closes both.
+- Electron apps may refuse to start because Chromium's own sandbox can't nest inside this one. If so, run them with `-- --no-sandbox`. Bubblewrap is the sandbox at that point.
+- AppImages that update themselves can't, since they can't see their own file. Use `-u`.
+- `hidraw` nodes are picked up at launch. Plug a DualShock or DualSense in before starting the game if you want gyro or the touchpad. Plain gamepad input hotplugs fine.
+- `-s NAME` opens a shell inside the sandbox with the same view as the app, for checking what it can see.
+
+### How it unpacks
+
+An AppImage is a small ELF runtime with a squashfs image glued on the end. `AppImageContain` reads the runtime's ELF header to find where the image starts and hands that offset to `unsquashfs`, so nothing from the AppImage runs on your machine while unpacking.
+
+Without `unsquashfs`, or for an AppImage that isn't squashfs inside (some newer ones use DwarFS), it falls back to the AppImage's own `--appimage-extract`, run inside a sandbox that sees a scratch folder and has no network. Older AppImages need `libfuse2` installed even for that, which is one more reason to have `unsquashfs`.
+
+The icon for the menu entry is also copied from inside a sandbox that only sees the app's folder, so an icon symlinked to one of your files copies nothing.
 
 ## Included shell config (`zshrc` / `bashrc`)
 
