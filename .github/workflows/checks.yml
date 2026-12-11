@@ -1,0 +1,31 @@
+name: Checks
+
+# Checks only. Nothing here builds or releases anything.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the tools the checks use
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck bubblewrap squashfs-tools dbus xdg-dbus-proxy
+
+      # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor,
+      # which stops bwrap. Fine to lift on a throwaway runner.
+      - name: Allow user namespaces for bwrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      # Called through bash, since uploads through the web UI drop the
+      # executable bit
+      - name: shellcheck
+        run: shellcheck ./*.sh tests/*.sh
+
+      - name: AppImageContain tests
+        run: AIC_REQUIRE_SANDBOX=1 bash tests/appimage_contain_test.sh
