@@ -311,8 +311,9 @@ HDR sources (HDR10, HDR10+, HLG, Dolby Vision, BT.2020)
                               zscale:     CPU, no GPU needed
                               Default $TONEMAP_BACKEND
       --tonemap-curve C       auto, hable, mobius, reinhard, bt.2390 or spline. bt.2390 and
-                              spline need libplacebo. auto = libplacebo's own default, or hable
-                              on zscale. Default $TONEMAP_CURVE
+                              spline need libplacebo. auto = libplacebo's own default, or mobius
+                              on zscale. hable keeps more highlight detail but comes out darker:
+                              white lands around 75% of SDR white. Default $TONEMAP_CURVE
 
 Where files go
   -o, --output-dir DIR        Write new files here, subfolders mirrored. Default: next to the
@@ -976,7 +977,8 @@ edit_hdr() {
         curves="auto hable mobius reinhard"
         case $TONEMAP_CURVE in bt.2390|spline) TONEMAP_CURVE=auto ;; esac
     fi
-    printf '%s\n' "    auto: libplacebo's own default, or hable on zscale. hable: filmic, darker. mobius: keeps more brightness."
+    printf '%s\n' "    auto: libplacebo's own default, or mobius on zscale. mobius: whites stay close to full brightness."
+    printf '%s\n' "    hable: more highlight detail, but darker overall. reinhard: in between."
     # Unquoted on purpose: one choice per word
     # shellcheck disable=SC2086
     prompt_choice "Tone map curve" "$TONEMAP_CURVE" $curves && TONEMAP_CURVE=$REPLY_VAL
@@ -1162,8 +1164,10 @@ resolve_tonemap() {
     TM_CURVE=$TONEMAP_CURVE
     if [ "$TM_BACKEND" = zscale ]; then
         case $TM_CURVE in
-            auto) TM_CURVE=hable ;;
-            bt.2390|spline) warn "Curve $TM_CURVE needs libplacebo; using hable with zscale."; TM_CURVE=hable ;;
+            # hable puts HDR reference white (203 nits) at about 75% of SDR
+            # white, which looks dim; mobius keeps it at about 90%
+            auto) TM_CURVE=mobius ;;
+            bt.2390|spline) warn "Curve $TM_CURVE needs libplacebo; using mobius with zscale."; TM_CURVE=mobius ;;
         esac
     fi
 

@@ -14,8 +14,9 @@
 * Bug fix: Ctrl+C or an error while an original was being copied to the in-progress dir (WIP dir) on another filesystem left a partial copy there, and every later run skipped that file as "already in the WIP dir". Partial copies from any move are now removed, as long as the source still exists
 * Bug fix: archived files that clash with an existing name got their timestamp put in the wrong place when a folder name had a dot and the file had no extension
 * The Ctrl+C and error cleanup now share one function, so they can't drift apart
+* HDR on the zscale backend: `--tonemap-curve auto` now means mobius instead of hable. Measured on a 1000-nit master, hable put HDR reference white (203 nits) at 76% of SDR white and 100 nits at 62%, which is why converted files looked dim. Mobius puts them at 92% and 84%. `--tonemap-curve hable` still gets the old look, with more highlight detail. libplacebo's `auto` is unchanged
 
-Reasons for changes: the old option names were too much alike to use without the help open (`--min-size` vs `--max-ratio`, `--scratch` vs `--wip`, `--archive` vs `ORIGINALS=move`), and flag names didn't match profile keys. The partial-copy bug could strand a file in the in-progress dir until someone deleted it by hand.
+Reasons for changes: the old option names were too much alike to use without the help open (`--min-size` vs `--max-ratio`, `--scratch` vs `--wip`, `--archive` vs `ORIGINALS=move`), and flag names didn't match profile keys. The partial-copy bug could strand a file in the in-progress dir until someone deleted it by hand. Tone mapped files on zscale came out noticeably darker than the source looked.
 
 2026.12.01 - New command: sort_by_type
 

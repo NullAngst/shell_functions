@@ -175,6 +175,8 @@ Up to version 10, `media_transcode` skipped every HDR and BT.2020 file. From 11 
 
 How it picks a backend: libplacebo first, since it tone maps on the GPU and is the only one that reads the Dolby Vision RPU. It gets a one-frame test at start, and if it can't get a Vulkan device the run says why and uses zscale on the CPU. zscale does HDR10, HLG and Dolby Vision files that carry an HDR10 or HLG base layer (profiles 7, 8.1, 8.4). Dolby Vision without one (profile 5, common on streaming-service rips) is skipped and logged when only zscale works, because it comes out green and purple without the RPU.
 
+On zscale, `--tonemap-curve auto` uses mobius, which keeps whites near full brightness. Before version 12 it used hable, which keeps more highlight detail but puts normal white at about three quarters brightness, so converted files looked dim. If you liked the old look, set `--tonemap-curve hable`.
+
 Tone mapping to 8-bit is dithered, but `--bit-depth 10` still gives smoother gradients in skies and dark scenes. I'd use it for converted HDR files.
 
 ## Where things end up
