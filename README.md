@@ -48,7 +48,7 @@ A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data
 | `folder_encrypt.sh` | `folder_encrypt` | Tars and GPG-encrypts a folder, `-D` reverses it. Encryption streams tar straight into gpg, so no unencrypted archive touches the disk. `-R` is bulk mode: every subdirectory of the target is handled on its own (or every `.gpg` inside it, with `-D`), and loose files in the target get moved into `loose_files/` first so they aren't left out. Asks before deleting sources, and won't extract on top of a folder that already exists. | `gpg`, `tar`, `gzip` |
 | `pw_manager.sh` | `pw_manager` | Menu-driven password manager. Vaults are GPG-encrypted tar archives (`.gpg` single password, `.gpg2` two-layer, two passwords), unpacked to RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`) while open. Search, add, and edit entries in a TUI, import/export CSV compatible with Bitwarden and KeePassXC, per-vault locking, rolling backups with a retention period. New vaults are added to the known-vaults list on their own. | `gpg`, `tar`, `gzip`; `python3` for CSV; `wl-copy` (Wayland) or `xclip`/`xsel` (X11) for clipboard |
 | `ripcd.sh` | `ripcd` | Interactive CD ripper. Pulls metadata, composers and cover art from MusicBrainz, supports multi-disc releases, offers to rip a hidden track before track 1, retries bad reads, resumes from the first failed track, writes a rip log, CUE sheet and checksums, and ReplayGain tags on FLAC. | `cdparanoia`, `curl`, `jq`, `eject`, `md5sum`; `flac` and `metaflac`, `lame`, or `oggenc` for the formats you pick |
-| `media_transcode.sh` | `media_transcode` | Batch-shrinks large video to HEVC in MKV, with optional downscaling, on CPU (libx265), NVIDIA (NVENC), or AMD/Intel (VAAPI). HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 (libplacebo on the GPU through Vulkan, or zscale on the CPU), BT.2020 SDR files are gamut mapped to BT.709. `--hdr skip` leaves them alone and logs them instead. No arguments opens a settings screen; flags or a saved profile plus `--yes` run it unattended (cron, systemd). See `media_transcode --help`. | `ffmpeg`, `ffprobe`, `md5sum`; `flock` if you run more than one instance on the same library; for HDR, an ffmpeg built with libplacebo (plus a working Vulkan driver) or libzimg |
+| `media_transcode.sh` | `media_transcode` | Batch-shrinks large video to HEVC in MKV, with optional downscaling, on CPU (libx265), NVIDIA (NVENC), or AMD/Intel (VAAPI). HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 (libplacebo on the GPU through Vulkan, or zscale on the CPU), BT.2020 SDR files are gamut mapped to BT.709. `--hdr skip` leaves them alone and logs them instead. No arguments opens a settings screen; flags or a saved profile plus `--yes` run it unattended (cron, systemd). See `media_transcode --help`, which starts with examples. | `ffmpeg`, `ffprobe`, `md5sum`; `flock` if you run more than one instance on the same library; for HDR, an ffmpeg built with libplacebo (plus a working Vulkan driver) or libzimg |
 | `system_update.sh` | `system_update` | Finds the native package manager (apt, dnf, yum, zypper, pacman plus yay/paru for AUR, apk, xbps, emerge, eopkg, or nix), runs its full upgrade, then its cleanup only if the upgrade went through, then updates Flatpak and Snap if they're installed. On read-only-root openSUSE (MicroOS, Aeon, Kalpa) it uses `transactional-update` instead. `-l` / `--log` also appends to `/var/log/system_update.log`. | root |
 | `ufw_tui.sh` | `ufw_tui` | Menu-driven front end for `ufw`: list, add, and remove rules, allow or deny by port (`80/tcp`) or source IP, set default policies, enable/disable/reload, or reset. | `ufw`, root |
 | `use_my_zsh.sh` | `use_my_zsh` | Installs zsh if it's missing, makes it the login shell for you and root, and installs the bundled `zshrc` for both. See below. | root |
@@ -140,13 +140,42 @@ DON'T RUN AN OLD AND A NEW `media_transcode` ON THE SAME LIBRARY AT THE SAME TIM
 
 `system_update` and `funcupdate` now log to `/var/log/system_update.log`. The old `/var/log/system-update.log` is left where it is; delete it whenever you like.
 
+### media_transcode 12 renamed its options
+
+The old option names looked too much alike (`--min-size` filtered files, `--max-ratio` stopped encodes, `--scratch` and `--wip` were both "a folder for while it runs"). Version 12 renames them so each one says what it does, and every flag now matches its profile key: `--max-height` is `MAX_HEIGHT`, `--temp-dir` is `TEMP_DIR`.
+
+The old flags and old profile keys still work. Each old flag prints a warning naming the new one, and a profile with old keys says so when it loads. To update a profile, load it and save it again: `media_transcode -p NAME --save-profile NAME -n -y`, or `s` in the settings screen.
+
+| Old | New |
+|---|---|
+| `-d`, `--dir` / `SCAN_DIR` | `-i`, `--input-dir` / `INPUT_DIR` |
+| `-m`, `--min-size` / `MIN_SIZE_GB` | `--larger-than` / `LARGER_THAN` |
+| `-H`, `--height` | `--max-height` |
+| `--10bit`, `--8bit` | `--bit-depth 10`, `--bit-depth 8` |
+| `--audio copy` | `--lossless-audio keep` |
+| `--audio compress --audio-codec C` / `AUDIO`, `AUDIO_CODEC` | `--lossless-audio C` / `LOSSLESS_AUDIO` |
+| `--max-ratio` / `MAX_OUTPUT_PCT` | `--give-up-at` / `GIVE_UP_AT` |
+| `--archive DIR` | `--archive-dir DIR` |
+| `--delete`, `--keep` | `--originals delete`, `--originals keep` |
+| `ORIGINALS="move"` | `ORIGINALS="archive"` |
+| `-o`, `--output` | `-o`, `--output-dir` |
+| `--suffix` | `--output-suffix` |
+| `--scratch` / `SCRATCH_DIR` | `--temp-dir` / `TEMP_DIR` |
+| `--wip` / `WIP_DIR` | `--in-progress-dir` / `IN_PROGRESS_DIR` |
+| `--hw-decode` / `HW_DECODE` | `--gpu-decode` / `GPU_DECODE` |
+| `HDR_MODE` | `HDR` |
+| `-c`, `--config FILE` | `-p`, `--profile FILE` |
+| `--set KEY=VALUE` | the key's own flag |
+
+One default changed: originals are now kept unless you say otherwise. Before, the default was to move them to an archive dir that had no default, so a first run without a profile couldn't start. Saved profiles always have an `ORIGINALS` line, so this doesn't change what they do.
+
 ### media_transcode 11 converts HDR by default
 
-Up to version 10, `media_transcode` skipped every HDR and BT.2020 file. From 11 on it converts them to SDR BT.709, and saved profiles without an `HDR_MODE` line get that too. If a profile runs from cron with originals set to delete, that means your HDR originals get deleted after conversion. IF YOU WANT TO KEEP HDR MASTERS, ADD `HDR_MODE="skip"` TO THAT PROFILE OR SWITCH ORIGINALS TO MOVE BEFORE THE NEXT RUN.
+Up to version 10, `media_transcode` skipped every HDR and BT.2020 file. From 11 on it converts them to SDR BT.709, and saved profiles without an `HDR` (or older `HDR_MODE`) line get that too. If a profile runs from cron with originals set to delete, that means your HDR originals get deleted after conversion. IF YOU WANT TO KEEP HDR MASTERS, ADD `HDR="skip"` TO THAT PROFILE OR SWITCH ORIGINALS TO ARCHIVE BEFORE THE NEXT RUN.
 
 How it picks a backend: libplacebo first, since it tone maps on the GPU and is the only one that reads the Dolby Vision RPU. It gets a one-frame test at start, and if it can't get a Vulkan device the run says why and uses zscale on the CPU. zscale does HDR10, HLG and Dolby Vision files that carry an HDR10 or HLG base layer (profiles 7, 8.1, 8.4). Dolby Vision without one (profile 5, common on streaming-service rips) is skipped and logged when only zscale works, because it comes out green and purple without the RPU.
 
-Tone mapping to 8-bit is dithered, but `--10bit` still gives smoother gradients in skies and dark scenes. I'd use it for converted HDR files.
+Tone mapping to 8-bit is dithered, but `--bit-depth 10` still gives smoother gradients in skies and dark scenes. I'd use it for converted HDR files.
 
 ## Where things end up
 

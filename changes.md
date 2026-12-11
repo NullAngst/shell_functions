@@ -1,5 +1,22 @@
 # Changes
 
+2026.12.10 - media_transcode UX overhaul
+
+* media_transcode 12: options renamed so each says what it does. `--input-dir`, `--larger-than`, `--max-height`, `--bit-depth`, `--give-up-at`, `--output-dir`, `--output-suffix`, `--originals keep|archive|delete`, `--archive-dir`, `--temp-dir`, `--in-progress-dir`, `--gpu-decode`. The README has the full old-to-new table
+* Every flag is now its profile key with dashes (`--max-height` is `MAX_HEIGHT`), and every key has a flag. `--x265-preset`, `--x265-params`, `--nvenc-preset` and `--extensions` are new flags; before, those needed `--set`
+* `--audio` plus `--audio-codec` became one option, `--lossless-audio keep|eac3|aac|opus`
+* `--profile` takes a name or a path to a .conf file, replacing `--config`
+* Old flags and old profile keys still work. Old flags print the new name, a profile with old keys says so when it loads, and saving it again writes the new keys
+* `--help` starts with examples and is grouped by question: which files, how to encode, HDR, where files go
+* Settings screen grouped the same way, with labels matching the flags. Validation errors name the menu label and the flag, so they read the same from the menu and from cron
+* Originals are now kept by default. The old default moved them to an archive dir that had no default, so a first run without a profile couldn't start
+* `--skip-codecs` takes h265, x265, x264 and avc as well as ffprobe's names. `--extensions` takes commas and leading dots
+* Bug fix: Ctrl+C or an error while an original was being copied to the in-progress dir (WIP dir) on another filesystem left a partial copy there, and every later run skipped that file as "already in the WIP dir". Partial copies from any move are now removed, as long as the source still exists
+* Bug fix: archived files that clash with an existing name got their timestamp put in the wrong place when a folder name had a dot and the file had no extension
+* The Ctrl+C and error cleanup now share one function, so they can't drift apart
+
+Reasons for changes: the old option names were too much alike to use without the help open (`--min-size` vs `--max-ratio`, `--scratch` vs `--wip`, `--archive` vs `ORIGINALS=move`), and flag names didn't match profile keys. The partial-copy bug could strand a file in the in-progress dir until someone deleted it by hand.
+
 2026.12.01 - New command: sort_by_type
 
 * sort_by_type: pulls files out of the subfolders of a directory into Category/extension folders (Audio, Video, Images, Text, Documents, Archives, Other), like Video/mkv or Audio/flac

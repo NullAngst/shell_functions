@@ -2,12 +2,12 @@
 #
 # media_transcode - batch-shrink large video files to HEVC (H.265) MKV
 #
-# Scans a directory tree for large video files and re-encodes them to HEVC,
+# Scans a folder tree for large video files and re-encodes them to HEVC,
 # optionally downscaling. HDR10, HLG, HDR10+ and Dolby Vision sources are
 # tone mapped to SDR BT.709 (libplacebo on the GPU through Vulkan, or zscale +
 # tonemap on the CPU), and BT.2020 SDR sources are gamut mapped to BT.709.
-# Set HDR_MODE=skip to leave them alone and log them instead. HDR metadata is
-# never passed through: every output is SDR BT.709 or keeps its SDR tags.
+# --hdr skip leaves them alone and logs them instead. HDR metadata is never
+# passed through: every output is SDR BT.709 or keeps its SDR tags.
 #
 # Run with no arguments for the interactive settings screen. For unattended
 # runs (cron, systemd) pass flags or a saved profile plus --yes. See --help.
@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-readonly VERSION="11"
+readonly VERSION="12"
 readonly PROG=${0##*/}
 
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
@@ -26,43 +26,48 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) ))
 fi
 
 # ===========================================================================
-# Settings. Every key can come from a profile file, a CLI flag or the menu.
+# Settings. Every key can come from a profile file, a flag or the menu, and
+# every key is its own flag: MAX_HEIGHT is --max-height, TEMP_DIR --temp-dir.
 # ===========================================================================
 SETTING_KEYS=(
-    SCAN_DIR MIN_SIZE_GB ENCODER QUALITY MAX_HEIGHT BIT_DEPTH
-    AUDIO AUDIO_CODEC ORIGINALS ARCHIVE_DIR OUTPUT_DIR OUTPUT_SUFFIX
-    SCRATCH_DIR WIP_DIR SKIP_CODECS MAX_OUTPUT_PCT ORDER
-    X265_PRESET X265_PARAMS NVENC_PRESET VAAPI_DEVICE HW_DECODE NICE EXTENSIONS
-    HDR_MODE TONEMAP_BACKEND TONEMAP_CURVE
+    INPUT_DIR LARGER_THAN SKIP_CODECS EXTENSIONS ORDER
+    ENCODER QUALITY MAX_HEIGHT BIT_DEPTH LOSSLESS_AUDIO GIVE_UP_AT
+    HDR TONEMAP_BACKEND TONEMAP_CURVE
+    ORIGINALS ARCHIVE_DIR OUTPUT_DIR OUTPUT_SUFFIX TEMP_DIR IN_PROGRESS_DIR
+    X265_PRESET X265_PARAMS NVENC_PRESET VAAPI_DEVICE GPU_DECODE NICE
 )
-SCAN_DIR=""
-MIN_SIZE_GB="20"
+INPUT_DIR=""
+LARGER_THAN="20"
+SKIP_CODECS=""
+EXTENSIONS="mkv mp4 m4v avi mov ts m2ts mts webm wmv mpg mpeg"
+ORDER="path"
 ENCODER="cpu"
 QUALITY="15"
 MAX_HEIGHT="720"
 BIT_DEPTH="8"
-AUDIO="copy"
-AUDIO_CODEC="eac3"
-ORIGINALS="move"
+LOSSLESS_AUDIO="keep"
+GIVE_UP_AT="90"
+HDR="tonemap"
+TONEMAP_BACKEND="auto"
+TONEMAP_CURVE="auto"
+ORIGINALS="keep"
 ARCHIVE_DIR=""
 OUTPUT_DIR=""
 OUTPUT_SUFFIX="_shrunk"
-SCRATCH_DIR=""
-WIP_DIR=""
-SKIP_CODECS=""
-MAX_OUTPUT_PCT="90"
-ORDER="path"
+TEMP_DIR=""
+IN_PROGRESS_DIR=""
 X265_PRESET="slow"
 X265_PARAMS="strong-intra-smoothing=0:rect=0:aq-mode=1:rd=4:psy-rd=0.75:psy-rdoq=4.0:rdoq-level=1:rskip=2"
 NVENC_PRESET="p5"
 VAAPI_DEVICE="/dev/dri/renderD128"
-HW_DECODE="auto"
+GPU_DECODE="auto"
 NICE="10"
-EXTENSIONS="mkv mp4 m4v avi mov ts m2ts mts webm wmv mpg mpeg"
-HDR_MODE="tonemap"
-TONEMAP_BACKEND="auto"
-TONEMAP_CURVE="auto"
 readonly TONEMAP_CURVES="auto hable mobius reinhard bt.2390 spline"
+
+# Settings from before version 12. Profiles and flags with these names still
+# work: set_setting maps them and the user is told the new name.
+LEGACY_AUDIO=""; LEGACY_AUDIO_CODEC=""
+USED_OLD_KEYS=0
 
 # --- Runtime options (not saved in profiles) ---
 DRY_RUN=0
@@ -103,6 +108,9 @@ TOTAL=0
 CUR_REL=""
 CUR_PARTS=()
 CLAIM_SRC=""; CLAIM_WIP=""
+# The move safe_move is doing right now. A move across filesystems is a copy,
+# and if it is cut short this tells the cleanup which half-copy to remove.
+MOVE_FROM=""; MOVE_TO=""
 LOCK_FD=""; LOCK_FILE=""
 
 # --- Probe results / messages ---
@@ -250,83 +258,119 @@ usage() {
     cat <<EOF
 Usage: $PROG [options]
 
-Shrinks large video files to HEVC in MKV. HDR10, HLG, HDR10+ and Dolby Vision
-files are tone mapped to SDR BT.709, BT.2020 SDR files are gamut mapped to
-BT.709. Files that can't be converted safely are skipped and listed in
-<scan dir>/$HDR_LOG_NAME.
-With no options an interactive settings screen opens; settings can be saved
-as named profiles.
+Re-encodes big video files to HEVC (H.265) in MKV to save space. With no
+options it opens a settings screen. Add --yes to start straight away with the
+options given (for cron or systemd).
 
-Scan and selection
-  -d, --dir DIR            Directory to scan (recursively)
-  -m, --min-size GIB       Only files larger than this many GiB (decimals ok, 0 = all)
-      --skip-codecs LIST   Skip sources already in these codecs, e.g. hevc,av1
-      --order ORDER        path | largest | smallest
-  -l, --limit N            Stop after N successful transcodes
+Examples
+  Open the settings screen:
+    $PROG
+  Dry run, list what would be done in ~/Videos:
+    $PROG -i ~/Videos -n
+  Shrink every file there over $LARGER_THAN GiB and keep the originals:
+    $PROG -i ~/Videos --yes
+  Files over 4 GiB on an AMD or Intel GPU, at most 1080p, originals moved away:
+    $PROG -i /srv/tv --larger-than 4 --encoder vaapi --max-height 1080 \\
+        --archive-dir /srv/tv_originals --yes
+  Save settings as profile "tv", then run with it from cron:
+    $PROG -i /srv/tv --encoder vaapi --save-profile tv
+    $PROG --profile tv --yes
 
-Encoding
-  -e, --encoder ENC        cpu (libx265) | nvidia (hevc_nvenc) | vaapi (hevc_vaapi, AMD/Intel)
-  -q, --quality N          CRF for cpu, CQ for nvidia, QP for vaapi. 0-51, lower = better and bigger.
-                           The scales are not equivalent between encoders.
-  -H, --height N           Max output height (e.g. 720, 1080). 0 keeps the source resolution.
-      --10bit | --8bit     Output bit depth (default 8)
-      --audio MODE         copy | compress   (compress re-encodes lossless tracks only:
-                           TrueHD, DTS-HD MA, FLAC, ALAC, PCM; lossy tracks are copied)
-      --audio-codec C      eac3 | aac | opus (for --audio compress)
-      --max-ratio PCT      Stop the encode and keep the original once the output reaches
-                           PCT% of the source size. 0 disables. Default 90.
-      --hw-decode MODE     auto | off   (auto: GPU decode, retry with CPU decode on failure)
-      --vaapi-device DEV   VAAPI render node (default /dev/dri/renderD128)
-      --nice N             CPU niceness for ffmpeg, 0-19 (0 = normal priority)
-      --set KEY=VALUE      Set any profile key (see list below)
+Which files
+  -i, --input-dir DIR         Folder to scan, subfolders included
+      --larger-than GIB       Only files bigger than this many GiB. Decimals ok, 0 = every file.
+                              Default $LARGER_THAN
+      --skip-codecs LIST      Leave files already in these video codecs alone, e.g. hevc,av1
+      --extensions LIST       File types to look at. Default:
+                              $EXTENSIONS
+      --order ORDER           path, largest or smallest first. Default $ORDER
+  -l, --limit N               Stop after N files are done
 
-HDR
-      --hdr MODE           tonemap | skip   (default tonemap)
-                           tonemap: HDR and BT.2020 sources become SDR BT.709
-                           skip:    HDR and BT.2020 sources are logged and left alone
-      --tonemap-backend B  auto | libplacebo | zscale
-                           libplacebo: GPU through Vulkan, best quality, the only one
-                                       that handles Dolby Vision profile 5
-                           zscale:     CPU (zimg + tonemap filter), no GPU needed
-                           auto:       libplacebo if it can start, else zscale
-      --tonemap-curve C    auto | hable | mobius | reinhard | bt.2390 | spline
-                           (bt.2390 and spline are libplacebo only; auto = libplacebo's
-                           own default, or hable on zscale)
+How to encode
+  -e, --encoder ENC           cpu (libx265), nvidia (hevc_nvenc) or vaapi (hevc_vaapi, AMD and
+                              Intel). Default $ENCODER
+  -q, --quality N             0-51, lower = better quality and bigger files. Default $QUALITY.
+                              It is CRF on cpu, CQ on nvidia, QP on vaapi, and the same number
+                              does not give the same result on each.
+      --max-height N          Downscale anything taller than this, e.g. 720 or 1080.
+                              0 keeps the resolution. Default $MAX_HEIGHT
+      --bit-depth 8|10        Default $BIT_DEPTH
+      --lossless-audio WHAT   keep, eac3, aac or opus. Re-encodes TrueHD, DTS-HD MA, FLAC, ALAC
+                              and PCM tracks to that codec. Lossy tracks are always copied.
+                              Default $LOSSLESS_AUDIO
+      --give-up-at PCT        Stop encoding a file and keep the original once the new file
+                              reaches PCT% of the original's size. 0 = never. Default $GIVE_UP_AT
+
+HDR sources (HDR10, HDR10+, HLG, Dolby Vision, BT.2020)
+      --hdr WHAT              tonemap: convert them to SDR BT.709
+                              skip:    leave them alone, list them in <input dir>/$HDR_LOG_NAME
+                              Default $HDR
+      --tonemap-backend B     auto:       libplacebo if it starts, else zscale
+                              libplacebo: GPU through Vulkan, best quality, the only one that
+                                          handles Dolby Vision profile 5
+                              zscale:     CPU, no GPU needed
+                              Default $TONEMAP_BACKEND
+      --tonemap-curve C       auto, hable, mobius, reinhard, bt.2390 or spline. bt.2390 and
+                              spline need libplacebo. auto = libplacebo's own default, or hable
+                              on zscale. Default $TONEMAP_CURVE
 
 Where files go
-      --archive DIR        After success, move originals here (folder layout mirrored)
-      --delete             After success, delete originals
-      --keep               After success, leave originals in place
-  -o, --output DIR         Write outputs here (folder layout mirrored). Default: next to source.
-      --suffix STR         Output name suffix (default "_shrunk"; may be empty)
-      --scratch DIR        Encode in this directory first, then move into place
-      --wip DIR            Move each source here while it is processed
+  -o, --output-dir DIR        Write new files here, subfolders mirrored. Default: next to the
+                              original
+      --output-suffix TEXT    Added to new file names: movie.mp4 becomes movie${OUTPUT_SUFFIX}.mkv.
+                              Can be empty unless originals are kept next to the new files.
+                              Default "$OUTPUT_SUFFIX"
+      --originals WHAT        What happens to an original once its new file checks out:
+                              keep, archive (move to --archive-dir) or delete. Default $ORIGINALS
+      --archive-dir DIR       Where archived originals go, subfolders mirrored. Giving this
+                              sets --originals archive.
+      --temp-dir DIR          Write each new file here while it encodes (a fast disk, say),
+                              then move it into place
+      --in-progress-dir DIR   Move each original here while it encodes, so other programs
+                              (Plex, Sonarr) leave it alone. It goes back if the encode fails.
 
-Profiles and running
-  -p, --profile NAME       Load $CONFIG_DIR/NAME.conf
-                           (default.conf is loaded automatically if it exists)
-  -c, --config FILE        Load settings from FILE
-      --save-profile NAME  Save the resulting settings as profile NAME
-  -n, --dry-run            Show what would happen; change nothing
-  -y, --yes                Skip the settings screen and start (cron, systemd)
-  -h, --help               Show this help
-  -V, --version            Show the version
+Advanced
+      --x265-preset P         ultrafast to placebo. Default $X265_PRESET
+      --x265-params P         Extra libx265 options, colon separated. "" for x265's defaults.
+      --nvenc-preset P        p1 (fastest) to p7 (best). Default $NVENC_PRESET
+      --vaapi-device DEV      Default $VAAPI_DEVICE
+      --gpu-decode WHAT       auto: decode on the GPU, retry on the CPU if that fails. off: CPU
+                              only. For nvidia and vaapi. Default $GPU_DECODE
+      --nice N                CPU priority for ffmpeg, 0 (normal) to 19 (lowest). Default $NICE
 
-Long options also accept --option=value. Short options can be grouped (-ny).
-Precedence: built-in defaults < profile < command-line flags < settings screen.
+Profiles
+  -p, --profile NAME|FILE     Load profile NAME from $CONFIG_DIR/,
+                              or a .conf file by path. default.conf loads by itself when no
+                              --profile is given.
+      --save-profile NAME     Save the settings from this command line as profile NAME
+                              and carry on
+
+Running
+  -n, --dry-run               Show what would happen, change nothing
+  -y, --yes                   Start right away, no settings screen. Also what happens when
+                              input isn't a terminal.
+  -h, --help                  Show this help
+  -V, --version               Show the version
+
+Later wins: built-in defaults, then the profile, then flags, then the settings screen.
+Every option from "Which files" through "Advanced" except --limit is also a profile
+setting: --max-height 1080 is MAX_HEIGHT="1080" in a .conf file.
+Long options also take --option=value. Short ones can be grouped, like -ny.
 
 During a run
-  Ctrl+C                   Abort now. Partial output is removed, WIP files are returned.
-  kill -USR1 <pid>         Finish the current file, then stop.
+  Ctrl+C                      Stop now. The half-written file is deleted and an original in
+                              the in-progress dir is put back.
+  kill -USR1 <pid>            Finish the current file, then stop.
 
-Files created
-  <scan dir>/$HDR_LOG_NAME   HDR / BT.2020 files that were skipped
-  <scan dir>/$STATE_DIR_NAME/locks/      Per-file locks, so several instances can share a library
-  <scan dir>/$STATE_DIR_NAME/no-gain.list  Files that did not shrink enough (delete a line to retry)
-  $LOG_DIR/  Run log and ffmpeg logs of failed files
-
-Profile keys
-  ${SETTING_KEYS[*]}
+Files it creates
+  <input dir>/$HDR_LOG_NAME
+      HDR files that were skipped
+  <input dir>/$STATE_DIR_NAME/locks/
+      Per-file locks, so several runs can share a folder
+  <input dir>/$STATE_DIR_NAME/no-gain.list
+      Files that hit --give-up-at. Delete a line to try that file again.
+  $LOG_DIR/
+      Run log, and ffmpeg logs of failed files
 EOF
 }
 
@@ -339,8 +383,46 @@ is_setting_key() {
     return 1
 }
 
+# Sets one setting by key. Takes the key names from before version 12 too,
+# and returns 1 for a key it doesn't know.
+set_setting() {
+    local key=$1 val=$2
+    case $key in
+        SCAN_DIR)       key=INPUT_DIR ;;
+        MIN_SIZE_GB)    key=LARGER_THAN ;;
+        MAX_OUTPUT_PCT) key=GIVE_UP_AT ;;
+        SCRATCH_DIR)    key=TEMP_DIR ;;
+        WIP_DIR)        key=IN_PROGRESS_DIR ;;
+        HW_DECODE)      key=GPU_DECODE ;;
+        HDR_MODE)       key=HDR ;;
+        AUDIO)          LEGACY_AUDIO=${val,,}; USED_OLD_KEYS=1; return 0 ;;
+        AUDIO_CODEC)    LEGACY_AUDIO_CODEC=${val,,}; USED_OLD_KEYS=1; return 0 ;;
+    esac
+    is_setting_key "$key" || return 1
+    [ "$key" = "$1" ] || USED_OLD_KEYS=1
+    printf -v "$key" '%s' "$val"
+}
+
+# Old AUDIO=copy|compress plus AUDIO_CODEC=eac3|aac|opus, folded into
+# LOSSLESS_AUDIO once a whole profile or command line has been read
+fold_legacy_audio() {
+    case $LEGACY_AUDIO in
+        copy) LOSSLESS_AUDIO=keep ;;
+        compress)
+            if [ -n "$LEGACY_AUDIO_CODEC" ]; then LOSSLESS_AUDIO=$LEGACY_AUDIO_CODEC
+            elif [ "$LOSSLESS_AUDIO" = keep ]; then LOSSLESS_AUDIO=eac3; fi ;;
+        *)
+            if [ -n "$LEGACY_AUDIO_CODEC" ] && [ "$LOSSLESS_AUDIO" != keep ]; then
+                LOSSLESS_AUDIO=$LEGACY_AUDIO_CODEC
+            fi ;;
+    esac
+    LEGACY_AUDIO=""; LEGACY_AUDIO_CODEC=""
+    return 0
+}
+
 load_config() {
     local file=$1 line key val n=0
+    USED_OLD_KEYS=0
     while IFS= read -r line || [ -n "$line" ]; do
         n=$(( n + 1 ))
         line=${line%$'\r'}
@@ -351,12 +433,13 @@ load_config() {
         val=${val#"${val%%[![:space:]]*}"}
         val=${val%"${val##*[![:space:]]}"}
         if [[ ${#val} -ge 2 && $val == \"*\" ]]; then val=${val:1:${#val}-2}; fi
-        if is_setting_key "$key"; then
-            printf -v "$key" '%s' "$val"
-        else
-            warn "$file:$n: unknown setting '$key' ignored"
-        fi
+        set_setting "$key" "$val" || warn "$file:$n: unknown setting '$key' ignored"
     done < "$file"
+    fold_legacy_audio
+    if [ "$USED_OLD_KEYS" -ne 0 ]; then
+        warn "$file uses setting names from before version 12. They still load. Save the profile again to update it (s in the settings screen, or --save-profile)."
+    fi
+    return 0
 }
 
 save_config() {
@@ -364,7 +447,8 @@ save_config() {
     mkdir -p -- "$(dirname -- "$file")" || return 1
     {
         printf '# %s profile, saved %s\n' "$PROG" "$(date '+%F %T')"
-        printf '# One KEY="value" per line. See %s --help.\n' "$PROG"
+        printf '# One KEY="value" per line. Each key is a flag: MAX_HEIGHT is --max-height.\n'
+        printf '# See %s --help for what they do.\n' "$PROG"
         for k in "${SETTING_KEYS[@]}"; do printf '%s="%s"\n' "$k" "${!k}"; done
     } > "$file"
 }
@@ -376,86 +460,108 @@ valid_profile_name() { [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != .* ]]; }
 # ===========================================================================
 # Command line
 # ===========================================================================
-# Option letters and long names, and which of them take a value. Long
-# options go through getopts too, as "-" with the name in OPTARG.
-LONG_WITH_VALUE=" dir min-size skip-codecs order limit encoder quality height audio audio-codec max-ratio hw-decode vaapi-device nice hdr tonemap-backend tonemap-curve set archive output suffix scratch wip profile config save-profile "
-LONG_EMPTY_OK=" skip-codecs suffix "
-LONG_FLAGS=" 10bit 8bit delete keep dry-run yes help version "
+# Every setting key is a long option that takes a value (MAX_HEIGHT is
+# --max-height). These are the others.
+RUN_WITH_VALUE=" limit profile save-profile set audio audio-codec "
+RUN_FLAGS=" dry-run yes help version "
+
+# Flags from before version 12. They still work, with a warning naming the
+# new one. "flag=value" means the old flag took no value of its own.
+declare -A OLD_FLAGS=(
+    [dir]=input-dir [min-size]=larger-than [height]=max-height
+    [max-ratio]=give-up-at [scratch]=temp-dir [wip]=in-progress-dir
+    [suffix]=output-suffix [output]=output-dir [hw-decode]=gpu-decode
+    [config]=profile [archive]=archive-dir
+    [delete]=originals=delete [keep]=originals=keep
+    [10bit]=bit-depth=10 [8bit]=bit-depth=8
+)
+declare -A OLD_SHORT=( [d]=input-dir [m]=larger-than [H]=max-height [c]=profile )
+
+flag_to_key() { local k=${1^^}; printf '%s' "${k//-/_}"; }
+
+takes_value() {
+    case $RUN_WITH_VALUE in *" $1 "*) return 0 ;; esac
+    is_setting_key "$(flag_to_key "$1")"
+}
 
 parse_args() {
-    local opt name val has_val
+    local opt name val has_val new key
     OPTIND=1
-    while getopts ':d:m:l:e:q:H:o:p:c:nyhV-:' opt; do
+    while getopts ':i:l:e:q:o:p:nyhVd:m:H:c:-:' opt; do
         if [ "$opt" = "-" ]; then
             name=${OPTARG%%=*}
-            case "$OPTARG" in
+            [ -n "$name" ] || die "Unknown option: --$OPTARG (see --help)"
+            case $OPTARG in
                 *=*) val=${OPTARG#*=}; has_val=1 ;;
-                *) val=""; has_val=0 ;;
+                *)   val=""; has_val=0 ;;
             esac
-            case "$LONG_WITH_VALUE" in
-                *" $name "*)
-                    if [ "$has_val" -eq 0 ]; then
-                        [ "$OPTIND" -le "$#" ] || die "Option --$name needs a value (see --help)."
-                        val=${!OPTIND}
-                        OPTIND=$(( OPTIND + 1 ))
-                    fi
-                    case "$LONG_EMPTY_OK" in
-                        *" $name "*) ;;
-                        *) [ -n "$val" ] || die "Option --$name needs a value (see --help)." ;;
-                    esac
-                    ;;
-                *)
-                    case "$LONG_FLAGS" in
-                        *" $name "*) [ "$has_val" -eq 0 ] || die "Option --$name takes no value." ;;
-                        *) die "Unknown option: --$name (see --help)" ;;
-                    esac
-                    ;;
+            if [ -n "${OLD_FLAGS[$name]+x}" ]; then
+                new=${OLD_FLAGS[$name]}
+                warn "--$name is now --${new/=/ }. The old name still works for now."
+                if [[ $new == *=* ]]; then
+                    [ "$has_val" -eq 0 ] || die "Option --$name takes no value."
+                    name=${new%%=*}; val=${new#*=}; has_val=1
+                else
+                    name=$new
+                fi
+            fi
+            if takes_value "$name"; then
+                if [ "$has_val" -eq 0 ]; then
+                    [ "$OPTIND" -le "$#" ] || die "Option --$name needs a value (see --help)."
+                    val=${!OPTIND}
+                    OPTIND=$(( OPTIND + 1 ))
+                fi
+            else
+                case $RUN_FLAGS in
+                    *" $name "*) [ "$has_val" -eq 0 ] || die "Option --$name takes no value." ;;
+                    *) die "Unknown option: --$name (see --help)" ;;
+                esac
+            fi
+        else
+            val=${OPTARG:-}
+            case $opt in
+                i) name="input-dir" ;;  l) name="limit" ;;   e) name="encoder" ;;
+                q) name="quality" ;;    o) name="output-dir" ;; p) name="profile" ;;
+                n) name="dry-run" ;;    y) name="yes" ;;     h) name="help" ;;  V) name="version" ;;
+                d|m|H|c)
+                    name=${OLD_SHORT[$opt]}
+                    warn "-$opt is now --$name. The old name still works for now." ;;
+                :) die "Option -$OPTARG needs a value (see --help)." ;;
+                *) die "Unknown option: -$OPTARG (see --help)" ;;
             esac
-            opt=$name
-            OPTARG=$val
         fi
-        case "$opt" in
-            d|dir)          CLI_SET[SCAN_DIR]=$OPTARG ;;
-            m|min-size)     CLI_SET[MIN_SIZE_GB]=$OPTARG ;;
-            skip-codecs)    CLI_SET[SKIP_CODECS]=$OPTARG ;;
-            order)          CLI_SET[ORDER]=$OPTARG ;;
-            l|limit)        LIMIT=$OPTARG
-                            [[ $LIMIT =~ ^[0-9]+$ ]] || die "--limit needs a whole number." ;;
-            e|encoder)      CLI_SET[ENCODER]=$OPTARG ;;
-            q|quality)      CLI_SET[QUALITY]=$OPTARG ;;
-            H|height)       CLI_SET[MAX_HEIGHT]=$OPTARG ;;
-            10bit)          CLI_SET[BIT_DEPTH]=10 ;;
-            8bit)           CLI_SET[BIT_DEPTH]=8 ;;
-            audio)          CLI_SET[AUDIO]=$OPTARG ;;
-            audio-codec)    CLI_SET[AUDIO_CODEC]=$OPTARG ;;
-            max-ratio)      CLI_SET[MAX_OUTPUT_PCT]=$OPTARG ;;
-            hw-decode)      CLI_SET[HW_DECODE]=$OPTARG ;;
-            vaapi-device)   CLI_SET[VAAPI_DEVICE]=$OPTARG ;;
-            nice)           CLI_SET[NICE]=$OPTARG ;;
-            hdr)            CLI_SET[HDR_MODE]=$OPTARG ;;
-            tonemap-backend) CLI_SET[TONEMAP_BACKEND]=$OPTARG ;;
-            tonemap-curve)  CLI_SET[TONEMAP_CURVE]=$OPTARG ;;
-            set)           [[ $OPTARG == *=* ]] || die "--set expects KEY=VALUE."
-                            is_setting_key "${OPTARG%%=*}" || die "--set: unknown key '${OPTARG%%=*}'."
-                            CLI_SET[${OPTARG%%=*}]=${OPTARG#*=} ;;
-            archive)        CLI_SET[ORIGINALS]=move; CLI_SET[ARCHIVE_DIR]=$OPTARG ;;
-            delete)         CLI_SET[ORIGINALS]=delete ;;
-            keep)           CLI_SET[ORIGINALS]=keep ;;
-            o|output)       CLI_SET[OUTPUT_DIR]=$OPTARG ;;
-            suffix)         CLI_SET[OUTPUT_SUFFIX]=$OPTARG ;;
-            scratch)        CLI_SET[SCRATCH_DIR]=$OPTARG ;;
-            wip)            CLI_SET[WIP_DIR]=$OPTARG ;;
-            p|profile)      PROFILE_NAME=$OPTARG; EXPLICIT_PROFILE=1
-                            valid_profile_name "$PROFILE_NAME" || die "Invalid profile name: $PROFILE_NAME" ;;
-            c|config)       CONFIG_FILE=$(expand_path "$OPTARG") ;;
-            save-profile)   SAVE_PROFILE=$OPTARG
-                            valid_profile_name "$SAVE_PROFILE" || die "Invalid profile name: $SAVE_PROFILE" ;;
-            n|dry-run)      DRY_RUN=1 ;;
-            y|yes)          ASSUME_YES=1 ;;
-            h|help)         usage; exit 0 ;;
-            V|version)      printf '%s\n' "$PROG version $VERSION"; exit 0 ;;
-            :)              die "Option -$OPTARG needs a value (see --help)." ;;
-            *)              die "Unknown option: -$OPTARG (see --help)" ;;
+
+        case $name in
+            limit)
+                [[ $val =~ ^[0-9]+$ ]] || die "--limit needs a whole number."
+                LIMIT=$(( 10#$val )) ;;
+            profile)
+                # A path, or a name in the config dir
+                if [[ $val == */* || $val == *.conf ]]; then
+                    CONFIG_FILE=$(expand_path "$val")
+                    PROFILE_NAME=${CONFIG_FILE##*/}; PROFILE_NAME=${PROFILE_NAME%.conf}
+                else
+                    valid_profile_name "$val" || die "Invalid profile name: $val"
+                    PROFILE_NAME=$val; CONFIG_FILE=""
+                fi
+                EXPLICIT_PROFILE=1 ;;
+            save-profile)
+                SAVE_PROFILE=${val%.conf}
+                valid_profile_name "$SAVE_PROFILE" || die "Invalid profile name: $val" ;;
+            dry-run)  DRY_RUN=1 ;;
+            yes)      ASSUME_YES=1 ;;
+            help)     usage; exit 0 ;;
+            version)  printf '%s\n' "$PROG version $VERSION"; exit 0 ;;
+            audio|audio-codec)
+                warn "--$name is replaced by --lossless-audio (keep, eac3, aac or opus). The old name still works for now."
+                CLI_SET[$(flag_to_key "$name")]=$val ;;
+            set)
+                # Older way to set any key; every key has its own flag now
+                [[ $val == ?*=* ]] || die "--set expects KEY=VALUE."
+                CLI_SET[${val%%=*}]=${val#*=} ;;
+            *)
+                key=$(flag_to_key "$name")
+                CLI_SET[$key]=$val ;;
         esac
     done
     shift $(( OPTIND - 1 ))
@@ -474,18 +580,20 @@ migrate_dir() {
 
 resolve_config() {
     local k
-    if [ -n "$CONFIG_FILE" ]; then
-        [ -f "$CONFIG_FILE" ] || die "Config file not found: $CONFIG_FILE"
+    [ -n "$CONFIG_FILE" ] || CONFIG_FILE=$(profile_path "$PROFILE_NAME")
+    if [ -f "$CONFIG_FILE" ]; then
         load_config "$CONFIG_FILE"
-    else
-        CONFIG_FILE=$(profile_path "$PROFILE_NAME")
-        if [ -f "$CONFIG_FILE" ]; then
-            load_config "$CONFIG_FILE"
-        elif [ "$EXPLICIT_PROFILE" -ne 0 ]; then
-            die "Profile '$PROFILE_NAME' not found ($CONFIG_FILE)."
-        fi
+    elif [ "$EXPLICIT_PROFILE" -ne 0 ]; then
+        die "Profile not found: $CONFIG_FILE"
     fi
-    for k in "${!CLI_SET[@]}"; do printf -v "$k" '%s' "${CLI_SET[$k]}"; done
+    # --archive-dir on its own means "archive the originals there"
+    if [ -n "${CLI_SET[ARCHIVE_DIR]:-}" ] && [ -z "${CLI_SET[ORIGINALS]+x}" ]; then
+        CLI_SET[ORIGINALS]=archive
+    fi
+    for k in "${!CLI_SET[@]}"; do
+        set_setting "$k" "${CLI_SET[$k]}" || die "--set: unknown setting '$k'."
+    done
+    fold_legacy_audio
 }
 
 # ===========================================================================
@@ -544,21 +652,41 @@ canon_dir_var() {
 }
 
 normalize_settings() {
+    local d c out="" exts=() codecs=()
     ENCODER=${ENCODER,,}
     case $ENCODER in amd|intel) ENCODER=vaapi ;; nvenc) ENCODER=nvidia ;; x265|libx265) ENCODER=cpu ;; esac
-    ORIGINALS=${ORIGINALS,,}; [ "$ORIGINALS" = archive ] && ORIGINALS=move
-    AUDIO=${AUDIO,,}; AUDIO_CODEC=${AUDIO_CODEC,,}; ORDER=${ORDER,,}; HW_DECODE=${HW_DECODE,,}
-    HDR_MODE=${HDR_MODE,,}; TONEMAP_BACKEND=${TONEMAP_BACKEND,,}; TONEMAP_CURVE=${TONEMAP_CURVE,,}
-    case $HDR_MODE in tonemapping|tonemapped|convert) HDR_MODE=tonemap ;; esac
+    ORIGINALS=${ORIGINALS,,}
+    case $ORIGINALS in move) ORIGINALS=archive ;; esac
+    LOSSLESS_AUDIO=${LOSSLESS_AUDIO,,}
+    case $LOSSLESS_AUDIO in copy|none|off) LOSSLESS_AUDIO=keep ;; libopus) LOSSLESS_AUDIO=opus ;; esac
+    ORDER=${ORDER,,}
+    GPU_DECODE=${GPU_DECODE,,}
+    case $GPU_DECODE in on|yes|gpu) GPU_DECODE=auto ;; no|cpu) GPU_DECODE=off ;; esac
+    HDR=${HDR,,}; TONEMAP_BACKEND=${TONEMAP_BACKEND,,}; TONEMAP_CURVE=${TONEMAP_CURVE,,}
+    case $HDR in tonemapping|tonemapped|convert) HDR=tonemap ;; esac
     case $TONEMAP_BACKEND in placebo|vulkan|gpu) TONEMAP_BACKEND=libplacebo ;; zimg|cpu) TONEMAP_BACKEND=zscale ;; esac
     case $TONEMAP_CURVE in bt2390) TONEMAP_CURVE=bt.2390 ;; esac
+    # ffprobe's names for the codecs people usually type differently
     SKIP_CODECS=${SKIP_CODECS,,}; SKIP_CODECS=${SKIP_CODECS// /}
+    if [ -n "$SKIP_CODECS" ]; then
+        IFS=, read -r -a codecs <<< "$SKIP_CODECS" || true
+        for c in "${codecs[@]}"; do
+            [ -n "$c" ] || continue
+            case $c in h265|x265|hevc) c=hevc ;; x264|avc) c=h264 ;; esac
+            out+="${out:+,}$c"
+        done
+        SKIP_CODECS=$out
+    fi
+    # "mkv,mp4" and ".mkv .mp4" both become "mkv mp4"
+    EXTENSIONS=${EXTENSIONS//,/ }; EXTENSIONS=${EXTENSIONS//./}
+    read -r -a exts <<< "$EXTENSIONS" || true
+    EXTENSIONS="${exts[*]}"
     MAX_HEIGHT=${MAX_HEIGHT%[pP]}
-    MAX_OUTPUT_PCT=${MAX_OUTPUT_PCT%\%}
-    local d
-    for d in SCAN_DIR ARCHIVE_DIR OUTPUT_DIR SCRATCH_DIR WIP_DIR; do canon_dir_var "$d"; done
-    # An output dir equal to the scan dir is the same as "next to the source"
-    if [ -n "$OUTPUT_DIR" ] && [ "$OUTPUT_DIR" = "$SCAN_DIR" ]; then OUTPUT_DIR=""; fi
+    GIVE_UP_AT=${GIVE_UP_AT%\%}
+    for d in INPUT_DIR ARCHIVE_DIR OUTPUT_DIR TEMP_DIR IN_PROGRESS_DIR; do canon_dir_var "$d"; done
+    # An output dir equal to the input dir is the same as "next to the original"
+    if [ -n "$OUTPUT_DIR" ] && [ "$OUTPUT_DIR" = "$INPUT_DIR" ]; then OUTPUT_DIR=""; fi
+    return 0
 }
 
 VALIDATION_ERRORS=()
@@ -566,85 +694,87 @@ verr() { VALIDATION_ERRORS+=("$*"); }
 
 check_dir() {
     local label=$1 p=$2
-    if [ ! -d "$p" ]; then verr "$label does not exist: $p"; return 1; fi
-    if [ ! -r "$p" ] || [ ! -x "$p" ]; then verr "$label is not readable: $p"; return 1; fi
-    if [ "$DRY_RUN" -eq 0 ] && [ ! -w "$p" ]; then verr "$label is not writable: $p"; return 1; fi
+    if [ ! -d "$p" ]; then verr "$label: does not exist: $p"; return 1; fi
+    if [ ! -r "$p" ] || [ ! -x "$p" ]; then verr "$label: not readable: $p"; return 1; fi
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -w "$p" ]; then verr "$label: not writable: $p"; return 1; fi
     return 0
 }
 
 is_int_range() { [[ $1 =~ ^[0-9]+$ ]] && [ "$(( 10#$1 ))" -ge "$2" ] && [ "$(( 10#$1 ))" -le "$3" ]; }
 
+# Each message starts with the menu label and the flag, so it reads the
+# same from the settings screen and from cron
 validate_settings() {
     VALIDATION_ERRORS=()
-    if [ -z "$SCAN_DIR" ]; then verr "Scan directory is not set."
-    else check_dir "Scan directory" "$SCAN_DIR"; fi
+    if [ -z "$INPUT_DIR" ]; then verr "Input dir (--input-dir): not set."
+    else check_dir "Input dir (--input-dir)" "$INPUT_DIR"; fi
 
-    [[ $MIN_SIZE_GB =~ ^[0-9]+(\.[0-9]+)?$ ]] || verr "Minimum size must be a number of GiB, e.g. 20 or 1.5."
+    [[ $LARGER_THAN =~ ^[0-9]+(\.[0-9]+)?$ ]] || verr "Larger than (--larger-than): needs a number of GiB, like 20 or 1.5."
 
     case $ENCODER in
-        cpu|nvidia|vaapi) have_encoder "$(enc_name)" || verr "Encoder $(enc_name) is not available in this ffmpeg build." ;;
-        *) verr "Encoder must be cpu, nvidia or vaapi (got '$ENCODER')." ;;
+        cpu|nvidia|vaapi) have_encoder "$(enc_name)" || verr "Encoder (--encoder): $(enc_name) is not in this ffmpeg build." ;;
+        *) verr "Encoder (--encoder): cpu, nvidia or vaapi, not '$ENCODER'." ;;
     esac
-    if [ "$ENCODER" = vaapi ] && [ ! -e "$VAAPI_DEVICE" ]; then verr "VAAPI device not found: $VAAPI_DEVICE"; fi
+    if [ "$ENCODER" = vaapi ] && [ ! -e "$VAAPI_DEVICE" ]; then verr "VAAPI device (--vaapi-device): $VAAPI_DEVICE not found."; fi
 
-    is_int_range "$QUALITY" 0 51 || verr "Quality must be a whole number from 0 to 51."
+    is_int_range "$QUALITY" 0 51 || verr "Quality (--quality): a whole number from 0 to 51."
     if ! [[ $MAX_HEIGHT =~ ^[0-9]+$ ]] || { [ "$(( 10#$MAX_HEIGHT ))" -ne 0 ] && [ "$(( 10#$MAX_HEIGHT ))" -lt 120 ]; }; then
-        verr "Max height must be 0 (keep source) or a height in pixels such as 720 or 1080."
+        verr "Max height (--max-height): 0 to keep the resolution, or a height like 720 or 1080."
     fi
-    [ "$BIT_DEPTH" = 8 ] || [ "$BIT_DEPTH" = 10 ] || verr "Bit depth must be 8 or 10."
-    [ "$AUDIO" = copy ] || [ "$AUDIO" = compress ] || verr "Audio mode must be copy or compress."
-    case $AUDIO_CODEC in
-        eac3|aac) ;;
-        opus) [ "$AUDIO" != compress ] || have_encoder libopus || verr "Audio codec opus needs libopus, which this ffmpeg lacks." ;;
-        *) verr "Audio codec must be eac3, aac or opus." ;;
+    [ "$BIT_DEPTH" = 8 ] || [ "$BIT_DEPTH" = 10 ] || verr "Bit depth (--bit-depth): 8 or 10."
+    case $LOSSLESS_AUDIO in
+        keep|eac3|aac) ;;
+        opus) have_encoder libopus || verr "Lossless audio (--lossless-audio): opus needs libopus, which this ffmpeg lacks." ;;
+        *) verr "Lossless audio (--lossless-audio): keep, eac3, aac or opus." ;;
     esac
+    is_int_range "$GIVE_UP_AT" 0 100 || verr "Give up at (--give-up-at): a percentage from 0 to 100."
 
     case $ORIGINALS in
-        move)
-            if [ -z "$ARCHIVE_DIR" ]; then verr "Originals are set to 'move' but no archive directory is set."
-            elif check_dir "Archive directory" "$ARCHIVE_DIR" && [ "$ARCHIVE_DIR" = "$SCAN_DIR" ]; then
-                verr "Archive directory cannot be the scan directory."
+        archive)
+            if [ -z "$ARCHIVE_DIR" ]; then verr "Originals (--originals): set to archive, but there is no archive dir (--archive-dir)."
+            elif check_dir "Archive dir (--archive-dir)" "$ARCHIVE_DIR" && [ "$ARCHIVE_DIR" = "$INPUT_DIR" ]; then
+                verr "Archive dir (--archive-dir): cannot be the input dir."
             fi ;;
         delete) ;;
         keep)
             if [ -z "$OUTPUT_SUFFIX" ] && [ -z "$OUTPUT_DIR" ]; then
-                verr "Keeping originals needs an output suffix or a separate output directory, or the output would overwrite the source."
+                verr "Originals (--originals): keeping them next to the new files needs an output suffix (--output-suffix) or an output dir (--output-dir), or a new .mkv would overwrite its original."
             fi ;;
-        *) verr "Originals must be move, delete or keep." ;;
+        *) verr "Originals (--originals): keep, archive or delete." ;;
     esac
 
-    [ -n "$OUTPUT_DIR" ] && check_dir "Output directory" "$OUTPUT_DIR"
-    [[ $OUTPUT_SUFFIX =~ ^[A-Za-z0-9._\ -]*$ ]] || verr "Output suffix may only contain letters, digits, space, '.', '_' and '-'."
-    [ -n "$SCRATCH_DIR" ] && check_dir "Scratch directory" "$SCRATCH_DIR"
-    if [ -n "$WIP_DIR" ]; then
-        check_dir "WIP directory" "$WIP_DIR" && [ "$WIP_DIR" = "$SCAN_DIR" ] && verr "WIP directory cannot be the scan directory."
+    [ -n "$OUTPUT_DIR" ] && check_dir "Output dir (--output-dir)" "$OUTPUT_DIR"
+    [[ $OUTPUT_SUFFIX =~ ^[A-Za-z0-9._\ -]*$ ]] || verr "Output suffix (--output-suffix): letters, digits, space, '.', '_' and '-' only."
+    [ -n "$TEMP_DIR" ] && check_dir "Temp dir (--temp-dir)" "$TEMP_DIR"
+    if [ -n "$IN_PROGRESS_DIR" ]; then
+        check_dir "In-progress dir (--in-progress-dir)" "$IN_PROGRESS_DIR" && [ "$IN_PROGRESS_DIR" = "$INPUT_DIR" ] \
+            && verr "In-progress dir (--in-progress-dir): cannot be the input dir."
     fi
-    [[ $SKIP_CODECS =~ ^[a-z0-9_,]*$ ]] || verr "Skip codecs must be a comma-separated list like hevc,av1."
-    is_int_range "$MAX_OUTPUT_PCT" 0 100 || verr "Max output ratio must be 0-100 (percent)."
-    case $ORDER in path|largest|smallest) ;; *) verr "Order must be path, largest or smallest." ;; esac
-    case $HW_DECODE in auto|off) ;; *) verr "Hardware decode must be auto or off." ;; esac
-    is_int_range "$NICE" 0 19 || verr "Nice level must be 0-19."
-    case $HDR_MODE in tonemap|skip) ;; *) verr "HDR mode must be tonemap or skip." ;; esac
+    [[ $SKIP_CODECS =~ ^[a-z0-9_,]*$ ]] || verr "Skip codecs (--skip-codecs): a comma-separated list like hevc,av1."
+    case $ORDER in path|largest|smallest) ;; *) verr "Order (--order): path, largest or smallest." ;; esac
+    case $GPU_DECODE in auto|off) ;; *) verr "GPU decode (--gpu-decode): auto or off." ;; esac
+    is_int_range "$NICE" 0 19 || verr "Nice (--nice): 0 to 19."
+    case $HDR in tonemap|skip) ;; *) verr "HDR (--hdr): tonemap or skip." ;; esac
     case $TONEMAP_BACKEND in
         auto) ;;
-        libplacebo) have_filter libplacebo || verr "Tone map backend libplacebo: this ffmpeg has no libplacebo filter." ;;
-        zscale) { have_filter zscale && have_filter tonemap; } || verr "Tone map backend zscale: this ffmpeg lacks the zscale or tonemap filter (needs libzimg)." ;;
-        *) verr "Tone map backend must be auto, libplacebo or zscale." ;;
+        libplacebo) have_filter libplacebo || verr "Tone map backend (--tonemap-backend): this ffmpeg has no libplacebo filter." ;;
+        zscale) { have_filter zscale && have_filter tonemap; } || verr "Tone map backend (--tonemap-backend): this ffmpeg lacks the zscale or tonemap filter (needs libzimg)." ;;
+        *) verr "Tone map backend (--tonemap-backend): auto, libplacebo or zscale." ;;
     esac
     case " $TONEMAP_CURVES " in
         *" $TONEMAP_CURVE "*)
             if [ "$TONEMAP_BACKEND" = zscale ]; then
-                case $TONEMAP_CURVE in bt.2390|spline) verr "Tone map curve $TONEMAP_CURVE needs libplacebo; zscale offers hable, mobius or reinhard." ;; esac
+                case $TONEMAP_CURVE in bt.2390|spline) verr "Tone map curve (--tonemap-curve): $TONEMAP_CURVE needs libplacebo; zscale has hable, mobius and reinhard." ;; esac
             fi ;;
-        *) verr "Tone map curve must be one of: $TONEMAP_CURVES." ;;
+        *) verr "Tone map curve (--tonemap-curve): one of $TONEMAP_CURVES." ;;
     esac
     case $X265_PRESET in
         ultrafast|superfast|veryfast|faster|fast|medium|slow|slower|veryslow|placebo) ;;
-        *) verr "x265 preset '$X265_PRESET' is not valid." ;;
+        *) verr "x265 preset (--x265-preset): '$X265_PRESET' is not a preset." ;;
     esac
-    [[ $NVENC_PRESET =~ ^[a-z0-9]+$ ]] || verr "NVENC preset '$NVENC_PRESET' is not valid."
-    [[ $X265_PARAMS =~ ^[A-Za-z0-9=:._,+-]*$ ]] || verr "x265 params contain unexpected characters."
-    [[ $EXTENSIONS =~ ^[A-Za-z0-9\ ]+$ && $EXTENSIONS =~ [A-Za-z0-9] ]] || verr "Extensions must be a space-separated list like 'mkv mp4'."
+    [[ $NVENC_PRESET =~ ^[a-z0-9]+$ ]] || verr "NVENC preset (--nvenc-preset): '$NVENC_PRESET' is not a preset."
+    [[ $X265_PARAMS =~ ^[A-Za-z0-9=:._,+-]*$ ]] || verr "x265 params (--x265-params): unexpected characters."
+    [[ $EXTENSIONS =~ ^[A-Za-z0-9\ ]+$ && $EXTENSIONS =~ [A-Za-z0-9] ]] || verr "Extensions (--extensions): a list like 'mkv mp4'."
     [ "${#VALIDATION_ERRORS[@]}" -eq 0 ]
 }
 
@@ -709,7 +839,9 @@ prompt_dir() {
     done
 }
 
-opt_or_none() { if [ -n "$1" ]; then printf '%s' "$1"; else printf '%s(none)%s' "$C_DIM" "$C_RST"; fi; }
+opt_or_none() {
+    if [ -n "$1" ]; then printf '%s' "$1"; else printf '%s(%s)%s' "$C_DIM" "${2:-none}" "$C_RST"; fi
+}
 
 desc_encoder() {
     case $ENCODER in
@@ -720,43 +852,64 @@ desc_encoder() {
     esac
     local st; st=$(encoder_status "$ENCODER" 2>/dev/null)
     [ -n "$st" ] && [ "$st" != available ] && printf '  %s[%s]%s' "$C_YEL" "$st" "$C_RST"
-    [ "$ENCODER" != cpu ] && [ "$HW_DECODE" = off ] && printf ', CPU decode'
+    [ "$ENCODER" != cpu ] && [ "$GPU_DECODE" = off ] && printf ', CPU decode'
     return 0
 }
 
+desc_order() {
+    case $ORDER in
+        largest)  printf 'largest first' ;;
+        smallest) printf 'smallest first' ;;
+        *)        printf 'by path' ;;
+    esac
+}
+
 desc_audio() {
-    if [ "$AUDIO" = compress ]; then
-        printf 'copy lossy tracks, re-encode lossless tracks to %s' "${AUDIO_CODEC^^}"
+    if [ "$LOSSLESS_AUDIO" = keep ]; then
+        printf 'keep, every audio track is copied as is'
     else
-        printf 'copy all tracks'
+        printf 're-encode lossless tracks to %s, copy the rest' "${LOSSLESS_AUDIO^^}"
+    fi
+}
+
+desc_give_up() {
+    if is_int_range "$GIVE_UP_AT" 1 100; then
+        printf '%s%%, keep the original if the new file gets that big' "$GIVE_UP_AT"
+    else
+        printf 'never, always finish the encode'
     fi
 }
 
 desc_hdr() {
-    if [ "$HDR_MODE" = skip ]; then
-        printf 'skip HDR and BT.2020 sources, list them in %s' "$HDR_LOG_NAME"
-        return 0
+    if [ "$HDR" = skip ]; then
+        printf 'skip, list them in %s' "$HDR_LOG_NAME"
+    else
+        printf 'tonemap to SDR BT.709, backend %s, curve %s' "$TONEMAP_BACKEND" "$TONEMAP_CURVE"
     fi
-    printf 'tone map to SDR BT.709, backend %s, curve %s' "$TONEMAP_BACKEND" "$TONEMAP_CURVE"
-    if [ -n "$TM_BACKEND" ]; then
-        printf '  %s(using %s)%s' "$C_DIM" "$TM_BACKEND" "$C_RST"
-    fi
-    return 0
 }
 
 desc_originals() {
     case $ORIGINALS in
-        move)   if [ -n "$ARCHIVE_DIR" ]; then printf 'move to %s' "$ARCHIVE_DIR"
-                else printf 'move to %s(archive dir not set)%s' "$C_RED" "$C_RST"; fi ;;
-        delete) printf '%sDELETE%s after a verified transcode' "$C_RED" "$C_RST" ;;
-        keep)   printf 'leave in place' ;;
+        archive) if [ -n "$ARCHIVE_DIR" ]; then printf 'archive, move them to %s' "$ARCHIVE_DIR"
+                 else printf 'archive, %sbut no archive dir is set%s' "$C_RED" "$C_RST"; fi ;;
+        delete)  printf '%sdelete%s once the new file checks out' "$C_RED" "$C_RST" ;;
+        keep)    printf 'keep, leave them where they are' ;;
+        *)       printf '%s%s (invalid)%s' "$C_RED" "$ORIGINALS" "$C_RST" ;;
     esac
 }
 
 desc_output() {
-    local where=${OUTPUT_DIR:-next to the source}
+    local where=${OUTPUT_DIR:-next to the original}
     printf '%s, named <name>%s.mkv' "$where" "$OUTPUT_SUFFIX"
 }
+
+desc_height() {
+    if is_int_range "$MAX_HEIGHT" 0 0; then printf 'keep the resolution'
+    else printf '%sp, smaller files are not upscaled' "$MAX_HEIGHT"; fi
+}
+
+menu_head() { printf ' %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
+menu_item() { printf '  %s%2d%s  %-15s  %s\n' "$C_CYN" "$1" "$C_RST" "$2" "$3"; }
 
 draw_menu() {
     local dry="off"
@@ -764,29 +917,30 @@ draw_menu() {
     [ -t 1 ] && printf '\e[H\e[2J'
     printf '%sMedia Transcode v%s%s   profile: %s\n' "$C_BLD" "$VERSION" "$C_RST" "$PROFILE_NAME"
     rule
-    menu_item 1  "Scan directory"  "$( [ -n "$SCAN_DIR" ] && printf '%s' "$SCAN_DIR" || printf '%s(not set)%s' "$C_RED" "$C_RST")"
-    menu_item 2  "Minimum size"    "$MIN_SIZE_GB GiB"
-    menu_item 3  "Encoder"         "$(desc_encoder)"
-    menu_item 4  "Quality"         "$(quality_label) $QUALITY  ${C_DIM}(lower = better quality, bigger file)${C_RST}"
-    menu_item 5  "Max height"      "$( is_int_range "$MAX_HEIGHT" 0 0 && printf '%s\n' 'keep source resolution' || printf '%s\n' "${MAX_HEIGHT}p (smaller sources are not upscaled)")"
-    menu_item 6  "Bit depth"       "${BIT_DEPTH}-bit"
-    menu_item 7  "Audio"           "$(desc_audio)"
-    menu_item 8  "Originals"       "$(desc_originals)"
-    menu_item 9  "Output"          "$(desc_output)"
-    menu_item 10 "Scratch dir"     "$(opt_or_none "$SCRATCH_DIR")"
-    menu_item 11 "WIP dir"         "$(opt_or_none "$WIP_DIR")"
-    menu_item 12 "Skip codecs"     "$(opt_or_none "$SKIP_CODECS")"
-    menu_item 13 "Size guard"      "$( is_int_range "$MAX_OUTPUT_PCT" 1 999999 && printf '%s\n' "abort if output reaches ${MAX_OUTPUT_PCT}% of source" || printf '%s\n' off)"
-    menu_item 14 "Order"           "$ORDER"
-    menu_item 15 "HDR"             "$(desc_hdr)"
-    menu_item 16 "Advanced"        "x265 params, presets, hw decode ($HW_DECODE), nice ($NICE), extensions"
+    menu_head "Which files"
+    menu_item 1  "Input dir"       "$( [ -n "$INPUT_DIR" ] && printf '%s' "$INPUT_DIR" || printf '%s(not set)%s' "$C_RED" "$C_RST")"
+    menu_item 2  "Larger than"     "$LARGER_THAN GiB"
+    menu_item 3  "Skip codecs"     "$(opt_or_none "$SKIP_CODECS")"
+    menu_item 4  "Order"           "$(desc_order)"
+    menu_head "How to encode"
+    menu_item 5  "Encoder"         "$(desc_encoder)"
+    menu_item 6  "Quality"         "$(quality_label) $QUALITY  ${C_DIM}(lower = better quality, bigger file)${C_RST}"
+    menu_item 7  "Max height"      "$(desc_height)"
+    menu_item 8  "Bit depth"       "${BIT_DEPTH}-bit"
+    menu_item 9  "Lossless audio"  "$(desc_audio)"
+    menu_item 10 "Give up at"      "$(desc_give_up)"
+    menu_item 11 "HDR"             "$(desc_hdr)"
+    menu_head "Where files go"
+    menu_item 12 "Output"          "$(desc_output)"
+    menu_item 13 "Originals"       "$(desc_originals)"
+    menu_item 14 "Temp dir"        "$(opt_or_none "$TEMP_DIR" "none, encode straight into the output folder")"
+    menu_item 15 "In-progress dir" "$(opt_or_none "$IN_PROGRESS_DIR" "none, originals stay put while encoding")"
+    menu_item 16 "Advanced"        "presets, x265 params, GPU decode $GPU_DECODE, nice $NICE, extensions"
     rule
-    printf '  %sEnter%s start   %s1-16%s edit  %ss%s save profile   %sn%s dry run: %s   %sq%s quit\n' \
+    printf '  %sEnter%s start   %s1-16%s change   %ss%s save profile   %sn%s dry run: %s   %sq%s quit\n' \
         "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry" "$C_BLD" "$C_RST"
     if [ -n "$MENU_MSG" ]; then printf '\n%s\n' "$MENU_MSG"; MENU_MSG=""; fi
 }
-
-menu_item() { printf '  %s%2d%s  %-15s %s\n' "$C_CYN" "$1" "$C_RST" "$2" "$3"; }
 
 edit_encoder() {
     local e nodes=() n i
@@ -803,7 +957,7 @@ edit_encoder() {
             VAAPI_DEVICE=${nodes[0]}
         fi
     fi
-    MENU_MSG="Note: quality numbers mean different things per encoder; re-check item 4."
+    MENU_MSG="Note: the same quality number gives different results on each encoder. Check item 6."
 }
 
 edit_hdr() {
@@ -811,10 +965,11 @@ edit_hdr() {
     printf '\n'
     printf '%s\n' "    tonemap: HDR10, HLG, HDR10+ and Dolby Vision become SDR BT.709; BT.2020 SDR is gamut mapped"
     printf '%s\n' "    skip:    those files are left alone and listed in $HDR_LOG_NAME"
-    prompt_choice "HDR sources" "$HDR_MODE" tonemap skip && HDR_MODE=$REPLY_VAL
-    [ "$HDR_MODE" = tonemap ] || return 0
+    prompt_choice "HDR sources" "$HDR" tonemap skip && HDR=$REPLY_VAL
+    [ "$HDR" = tonemap ] || return 0
     printf '    libplacebo: %s\n' "$(have_filter libplacebo && printf 'in this ffmpeg (GPU via Vulkan, handles Dolby Vision profile 5)' || printf 'not in this ffmpeg')"
     printf '    zscale:     %s\n' "$( { have_filter zscale && have_filter tonemap; } && printf 'in this ffmpeg (CPU)' || printf 'not in this ffmpeg (needs libzimg)')"
+    printf '    auto:       libplacebo if it starts, else zscale\n'
     prompt_choice "Tone map backend" "$TONEMAP_BACKEND" auto libplacebo zscale && TONEMAP_BACKEND=$REPLY_VAL
     curves=$TONEMAP_CURVES
     if [ "$TONEMAP_BACKEND" = zscale ]; then
@@ -830,53 +985,51 @@ edit_hdr() {
 
 edit_advanced() {
     printf '\n'
-    prompt_choice "x265 preset" "$X265_PRESET" ultrafast superfast veryfast faster fast medium slow slower veryslow placebo && X265_PRESET=$REPLY_VAL
-    prompt_text "x265 params (empty = x265 defaults)" "$X265_PARAMS" && X265_PARAMS=$REPLY_VAL
-    prompt_choice "NVENC preset" "$NVENC_PRESET" p1 p2 p3 p4 p5 p6 p7 && NVENC_PRESET=$REPLY_VAL
-    prompt_choice "GPU decode for hw encoders" "$HW_DECODE" auto off && HW_DECODE=$REPLY_VAL
-    prompt_int "Nice level for ffmpeg (0 = normal priority)" "$NICE" 0 19 && NICE=$REPLY_VAL
-    prompt_text "File extensions to scan" "$EXTENSIONS" && EXTENSIONS=$REPLY_VAL
+    prompt_choice "x265 preset (cpu encoder)" "$X265_PRESET" ultrafast superfast veryfast faster fast medium slow slower veryslow placebo && X265_PRESET=$REPLY_VAL
+    prompt_text "x265 params (empty = x265's defaults)" "$X265_PARAMS" && X265_PARAMS=$REPLY_VAL
+    prompt_choice "NVENC preset, p1 fastest to p7 best (nvidia encoder)" "$NVENC_PRESET" p1 p2 p3 p4 p5 p6 p7 && NVENC_PRESET=$REPLY_VAL
+    prompt_choice "GPU decode, auto falls back to CPU (nvidia and vaapi)" "$GPU_DECODE" auto off && GPU_DECODE=$REPLY_VAL
+    prompt_int "Nice for ffmpeg, 0 normal to 19 lowest" "$NICE" 0 19 && NICE=$REPLY_VAL
+    prompt_text "File extensions to look at" "$EXTENSIONS" && EXTENSIONS=$REPLY_VAL
     return 0
 }
 
 edit_item() {
     printf '\n'
     case $1 in
-        1)  prompt_dir "Directory to scan" "$SCAN_DIR" && SCAN_DIR=$REPLY_VAL ;;
-        2)  while prompt_text "Only process files larger than (GiB, decimals ok, 0 = all)" "$MIN_SIZE_GB"; do
-                [[ $REPLY_VAL =~ ^[0-9]+(\.[0-9]+)?$ ]] && { MIN_SIZE_GB=$REPLY_VAL; break; }
+        1)  prompt_dir "Folder to scan, subfolders included" "$INPUT_DIR" && INPUT_DIR=$REPLY_VAL ;;
+        2)  while prompt_text "Only files bigger than this many GiB (decimals ok, 0 = every file)" "$LARGER_THAN"; do
+                [[ $REPLY_VAL =~ ^[0-9]+(\.[0-9]+)?$ ]] && { LARGER_THAN=$REPLY_VAL; break; }
                 printf '%s\n' "  Please enter a number like 20 or 1.5."
             done ;;
-        3)  edit_encoder ;;
-        4)  prompt_int "$(quality_label) value, 0-51 (lower = better quality, bigger file)" "$QUALITY" 0 51 && QUALITY=$REPLY_VAL ;;
-        5)  prompt_int "Max output height in pixels, e.g. 720 or 1080 (0 = keep source)" "$MAX_HEIGHT" 0 8640 && MAX_HEIGHT=$REPLY_VAL ;;
-        6)  prompt_choice "Output bit depth" "$BIT_DEPTH" 8 10 && BIT_DEPTH=$REPLY_VAL ;;
-        7)  prompt_choice "Audio: copy all, or compress lossless tracks" "$AUDIO" copy compress && AUDIO=$REPLY_VAL
-            if [ "$AUDIO" = compress ]; then
-                printf '%s\n' "    eac3: widest device support (max 5.1, 7.1 is downmixed)   aac: universal   opus: smallest"
-                prompt_choice "Codec for lossless tracks" "$AUDIO_CODEC" eac3 aac opus && AUDIO_CODEC=$REPLY_VAL
-            fi ;;
-        8)  prompt_choice "After success, originals are" "$ORIGINALS" move delete keep && ORIGINALS=$REPLY_VAL
-            [ "$ORIGINALS" = move ] && prompt_dir "Archive directory (folder layout is mirrored)" "$ARCHIVE_DIR" && ARCHIVE_DIR=$REPLY_VAL ;;
-        9)  prompt_dir "Output directory (empty = next to the source)" "$OUTPUT_DIR" 1 && OUTPUT_DIR=$REPLY_VAL
-            [ "$OUTPUT_DIR" = "$SCAN_DIR" ] && OUTPUT_DIR=""
-            while prompt_text "Output name suffix (may be empty)" "$OUTPUT_SUFFIX"; do
-                [[ $REPLY_VAL =~ ^[A-Za-z0-9._\ -]*$ ]] && { OUTPUT_SUFFIX=$REPLY_VAL; break; }
-                printf '%s\n' "  Letters, digits, space, '.', '_' and '-' only."
-            done ;;
-        10) prompt_dir "Scratch directory (empty = encode in place)" "$SCRATCH_DIR" 1 && SCRATCH_DIR=$REPLY_VAL ;;
-        11) prompt_dir "WIP directory (empty = none; locks already stop instances colliding)" "$WIP_DIR" 1 && WIP_DIR=$REPLY_VAL ;;
-        12) while prompt_text "Skip sources already in these codecs, comma separated (e.g. hevc,av1)" "$SKIP_CODECS"; do
+        3)  while prompt_text "Leave files in these video codecs alone, comma separated (e.g. hevc,av1)" "$SKIP_CODECS"; do
                 REPLY_VAL=${REPLY_VAL,,}; REPLY_VAL=${REPLY_VAL// /}
                 [[ $REPLY_VAL =~ ^[a-z0-9_,]*$ ]] && { SKIP_CODECS=$REPLY_VAL; break; }
                 printf '%s\n' "  Use a comma-separated list like hevc,av1."
             done ;;
-        13) prompt_int "Abort and keep the original if output reaches this % of source (0 = off)" "$MAX_OUTPUT_PCT" 0 100 && MAX_OUTPUT_PCT=$REPLY_VAL ;;
-        14) prompt_choice "Processing order" "$ORDER" path largest smallest && ORDER=$REPLY_VAL ;;
-        15) edit_hdr ;;
+        4)  prompt_choice "Work through them" "$ORDER" path largest smallest && ORDER=$REPLY_VAL ;;
+        5)  edit_encoder ;;
+        6)  prompt_int "$(quality_label), 0-51 (lower = better quality, bigger file)" "$QUALITY" 0 51 && QUALITY=$REPLY_VAL ;;
+        7)  prompt_int "Downscale anything taller than this, e.g. 720 or 1080 (0 = keep resolution)" "$MAX_HEIGHT" 0 8640 && MAX_HEIGHT=$REPLY_VAL ;;
+        8)  prompt_choice "Bit depth" "$BIT_DEPTH" 8 10 && BIT_DEPTH=$REPLY_VAL ;;
+        9)  printf '%s\n' "    Lossless tracks are TrueHD, DTS-HD MA, FLAC, ALAC and PCM. Lossy tracks are always copied."
+            printf '%s\n' "    keep: copy them too   eac3: widest device support (max 5.1)   aac: plays anywhere   opus: smallest"
+            prompt_choice "Lossless audio" "$LOSSLESS_AUDIO" keep eac3 aac opus && LOSSLESS_AUDIO=$REPLY_VAL ;;
+        10) prompt_int "Give up and keep the original when the new file reaches this % of its size (0 = never)" "$GIVE_UP_AT" 0 100 && GIVE_UP_AT=$REPLY_VAL ;;
+        11) edit_hdr ;;
+        12) prompt_dir "Output dir, subfolders mirrored (empty = next to the original)" "$OUTPUT_DIR" 1 && OUTPUT_DIR=$REPLY_VAL
+            while prompt_text "Output suffix, added to new file names (may be empty)" "$OUTPUT_SUFFIX"; do
+                [[ $REPLY_VAL =~ ^[A-Za-z0-9._\ -]*$ ]] && { OUTPUT_SUFFIX=$REPLY_VAL; break; }
+                printf '%s\n' "  Letters, digits, space, '.', '_' and '-' only."
+            done ;;
+        13) prompt_choice "Once a new file checks out, its original is" "$ORIGINALS" keep archive delete && ORIGINALS=$REPLY_VAL
+            [ "$ORIGINALS" = archive ] && prompt_dir "Archive dir, subfolders mirrored" "$ARCHIVE_DIR" && ARCHIVE_DIR=$REPLY_VAL ;;
+        14) prompt_dir "Temp dir, new files are written here while encoding (empty = none)" "$TEMP_DIR" 1 && TEMP_DIR=$REPLY_VAL ;;
+        15) prompt_dir "In-progress dir, originals wait here while encoding (empty = none)" "$IN_PROGRESS_DIR" 1 && IN_PROGRESS_DIR=$REPLY_VAL ;;
         16) edit_advanced ;;
         *)  MENU_MSG="No item $1." ;;
     esac
+    normalize_settings
     # A prompt cut short by Ctrl+D just leaves the setting as it was
     return 0
 }
@@ -930,13 +1083,13 @@ build_encoder_settings() {
             VIDEO_ENC=(-c:v hevc_nvenc -preset:v "$NVENC_PRESET" -tune:v hq -rc:v vbr -cq:v "$QUALITY" -b:v 0 -rc-lookahead:v 32)
             if [ "$BIT_DEPTH" -eq 10 ]; then VIDEO_ENC+=(-profile:v main10); HW_FMT=p010le; SW_FMT=p010le
             else HW_FMT=nv12; SW_FMT=nv12; fi
-            if [ "$HW_DECODE" = auto ] && have_filter scale_cuda; then ATTEMPTS=(gpu sw); else ATTEMPTS=(sw); fi
+            if [ "$GPU_DECODE" = auto ] && have_filter scale_cuda; then ATTEMPTS=(gpu sw); else ATTEMPTS=(sw); fi
             ;;
         vaapi)
             VIDEO_ENC=(-c:v hevc_vaapi -qp:v "$QUALITY")
             if [ "$BIT_DEPTH" -eq 10 ]; then VIDEO_ENC+=(-profile:v main10); HW_FMT=p010; SW_FMT=p010le
             else HW_FMT=nv12; SW_FMT=nv12; fi
-            if [ "$HW_DECODE" = auto ] && have_filter scale_vaapi; then ATTEMPTS=(gpu sw); else ATTEMPTS=(sw); fi
+            if [ "$GPU_DECODE" = auto ] && have_filter scale_vaapi; then ATTEMPTS=(gpu sw); else ATTEMPTS=(sw); fi
             ;;
     esac
 }
@@ -981,7 +1134,7 @@ test_zscale() {
 resolve_tonemap() {
     local why_pl="" t names=()
     TM_BACKEND=""; TM_REASON=""; TM_CURVE=""; TM_STRIP=""; ENC_HDR_ARGS=()
-    [ "$HDR_MODE" = tonemap ] || return 0
+    [ "$HDR" = tonemap ] || return 0
 
     case $TONEMAP_BACKEND in
         libplacebo)
@@ -1043,8 +1196,8 @@ pick_name() {
 hdr_decide() {
     HDR_CONVERT=0; HDR_SKIP_WHY=""
     [ -n "$PR_KIND" ] || return 0
-    if [ "$HDR_MODE" = skip ]; then
-        HDR_SKIP_WHY="HDR mode is skip"
+    if [ "$HDR" = skip ]; then
+        HDR_SKIP_WHY="--hdr is set to skip"
     elif [ "$PR_KIND" = unsure ]; then
         HDR_SKIP_WHY="BT.2020 with no transfer tag, could be HDR or SDR, check it by hand"
     elif [ -z "$TM_BACKEND" ]; then
@@ -1279,10 +1432,10 @@ build_stream_args() {
         case $type in
             audio)
                 MAP_ARGS+=(-map "0:$idx")
-                if [ "$AUDIO" = compress ] && is_lossless_audio "$codec" "${P[streams.stream.$i.profile]:-}"; then
+                if [ "$LOSSLESS_AUDIO" != keep ] && is_lossless_audio "$codec" "${P[streams.stream.$i.profile]:-}"; then
                     ch=${P[streams.stream.$i.channels]:-2}
                     [[ $ch =~ ^[0-9]+$ ]] || ch=2
-                    case $AUDIO_CODEC in
+                    case $LOSSLESS_AUDIO in
                         eac3)
                             if [ "$ch" -le 2 ]; then br=224k; else br=640k; fi
                             MAP_ARGS+=("-c:$oi" eac3 "-b:$oi" "$br")
@@ -1317,7 +1470,7 @@ build_stream_args() {
 
     local parts=()
     [ "$a_copy" -ne 0 ] && parts+=("$a_copy copied")
-    [ "$a_enc" -ne 0 ]  && parts+=("$a_enc re-encoded to ${AUDIO_CODEC^^} ($(IFS=,; printf '%s' "${enc_from[*]}"))")
+    [ "$a_enc" -ne 0 ]  && parts+=("$a_enc re-encoded to ${LOSSLESS_AUDIO^^} ($(IFS=,; printf '%s' "${enc_from[*]}"))")
     PLAN_AUDIO=$(join_parts "${parts[@]}")
     parts=()
     [ "$s_copy" -ne 0 ] && parts+=("$s_copy copied")
@@ -1429,34 +1582,50 @@ release_lock() {
     return 0
 }
 
-# Put a WIP-claimed source back where it came from.
+# Put an original from the in-progress dir back where it came from.
 return_claim() {
     [ -n "$CLAIM_WIP" ] || return 0
     if [ ! -e "$CLAIM_WIP" ]; then :
     elif [ -e "$CLAIM_SRC" ]; then
-        warn "Could not return $CLAIM_WIP: $CLAIM_SRC exists. Left in the WIP dir."
+        warn "Could not put back $CLAIM_WIP: $CLAIM_SRC exists. Left in the in-progress dir."
+    elif safe_move "$CLAIM_WIP" "$CLAIM_SRC"; then
+        info "  Put the original back from the in-progress dir."
     else
-        mv -n -- "$CLAIM_WIP" "$CLAIM_SRC" 2>/dev/null || true
-        if [ -e "$CLAIM_WIP" ]; then warn "Could not return $CLAIM_WIP to $CLAIM_SRC."
-        else info "  Returned source from WIP dir."; fi
+        warn "Could not put back $CLAIM_WIP to $CLAIM_SRC."
     fi
     CLAIM_WIP=""; CLAIM_SRC=""
 }
 
 # Move without ever overwriting. Succeeds only if the source is gone afterwards.
+# mv -n is not POSIX, but GNU, BSD and BusyBox mv all have it.
 safe_move() {
-    local from=$1 to=$2
+    local from=$1 to=$2 rc=0
     [ -e "$to" ] && return 1
-    mv -n -- "$from" "$to" 2>/dev/null
-    [ ! -e "$from" ] && [ -e "$to" ]
+    MOVE_FROM=$from; MOVE_TO=$to
+    mv -n -- "$from" "$to" 2>/dev/null || rc=1
+    MOVE_FROM=""; MOVE_TO=""
+    [ "$rc" -eq 0 ] && [ ! -e "$from" ] && [ -e "$to" ]
 }
 
+# A move cut short by Ctrl+C or an error. While the source still exists the
+# destination can only be a partial copy, so it goes. Never the only copy.
+undo_partial_move() {
+    if [ -n "$MOVE_TO" ] && [ -e "$MOVE_FROM" ] && [ -e "$MOVE_TO" ]; then
+        rm -f -- "$MOVE_TO" && info "Removed partial copy: $MOVE_TO"
+    fi
+    MOVE_FROM=""; MOVE_TO=""
+    return 0
+}
+
+# Adds a timestamp before the extension when the path is taken. Works on the
+# file name only, so a dot in a folder name can't be mistaken for one.
 unique_path() {
-    local p=$1 base ext
+    local p=$1 dir name base ext=""
     [ -e "$p" ] || { printf '%s' "$p"; return; }
-    base=${p%.*}; ext=${p##*.}
-    [ "$base" = "$p" ] && ext="" || ext=".$ext"
-    printf '%s.%s%s' "$base" "$(date +%Y%m%d-%H%M%S)" "$ext"
+    dir=${p%/*}; name=${p##*/}
+    base=$name
+    if [[ $name == ?*.* ]]; then base=${name%.*}; ext=".${name##*.}"; fi
+    printf '%s/%s.%s%s' "$dir" "$base" "$(date +%Y%m%d-%H%M%S)" "$ext"
 }
 
 # Delete / archive / keep the original after a verified transcode.
@@ -1466,7 +1635,7 @@ handle_original() {
         delete)
             rm -f -- "$input" || { ORIG_MSG="could not delete $input"; return 1; }
             ORIG_MSG="original deleted" ;;
-        move)
+        archive)
             dest=$(unique_path "$ARCHIVE_DIR/$rel")
             mkdir -p -- "${dest%/*}" || { ORIG_MSG="could not create ${dest%/*}"; return 1; }
             same_fs "$input" "${dest%/*}" || info "  Copying original to archive (different filesystem)..."
@@ -1474,7 +1643,7 @@ handle_original() {
             ORIG_MSG="original archived to $dest" ;;
         keep)
             if [ "$input" != "$src" ]; then
-                safe_move "$input" "$src" || { ORIG_MSG="could not return original from WIP dir ($input)"; return 1; }
+                safe_move "$input" "$src" || { ORIG_MSG="could not put the original back from the in-progress dir ($input)"; return 1; }
             fi
             ORIG_MSG="original kept" ;;
     esac
@@ -1538,7 +1707,8 @@ mark() {
     case $cat in
         done)   CNT_DONE=$(( CNT_DONE + 1 ));     printf '  %sDone:%s %s\n' "$C_GRN" "$C_RST" "$*" ;;
         dry)    CNT_DRY=$(( CNT_DRY + 1 ));       printf '  %s[dry run]%s %s\n' "$C_CYN" "$C_RST" "$*" ;;
-        hdr)    CNT_HDR=$(( CNT_HDR + 1 ));       printf '  %sSkipped, HDR:%s %s\n' "$C_YEL" "$C_RST" "$*" ;;        skip)   CNT_SKIP=$(( CNT_SKIP + 1 ));     printf '  %sSkipped:%s %s\n' "$C_YEL" "$C_RST" "$*" ;;
+        hdr)    CNT_HDR=$(( CNT_HDR + 1 ));       printf '  %sSkipped, HDR:%s %s\n' "$C_YEL" "$C_RST" "$*" ;;
+        skip)   CNT_SKIP=$(( CNT_SKIP + 1 ));     printf '  %sSkipped:%s %s\n' "$C_YEL" "$C_RST" "$*" ;;
         nogain) CNT_NOGAIN=$(( CNT_NOGAIN + 1 )); printf '  %sNot worth it:%s %s\n' "$C_YEL" "$C_RST" "$*" ;;
         fail)   CNT_FAIL=$(( CNT_FAIL + 1 ));     printf '  %sFAILED:%s %s\n' "$C_RED" "$C_RST" "$*" >&2
                 FAILED_FILES+=("$CUR_REL: $*") ;;
@@ -1551,7 +1721,7 @@ mark() {
 # ===========================================================================
 process_file() {
     local n=$1 src=$2 size=$3
-    local rel=${src#"$SCAN_DIR"/}
+    local rel=${src#"$INPUT_DIR"/}
     CUR_REL=$rel
     printf '\n%s[%d/%d]%s %s  %s%s%s\n' "$C_BLD" "$n" "$TOTAL" "$C_RST" "$rel" "$C_DIM" "$(fmt_size "$size")" "$C_RST"
     if [ "$DRY_RUN" -eq 0 ]; then
@@ -1617,7 +1787,7 @@ process_one() {
     local final_path="$final_dir/$out_name"
     local stage_path="$final_dir/.${out_name}.${key}.part"
     local encode_path=$stage_path
-    [ -n "$SCRATCH_DIR" ] && encode_path="$SCRATCH_DIR/.${key}_${out_name}.part"
+    [ -n "$TEMP_DIR" ] && encode_path="$TEMP_DIR/.${key}_${out_name}.part"
     local replaces_src=0
     [ "$final_path" = "$src" ] && replaces_src=1
 
@@ -1641,11 +1811,11 @@ process_one() {
 
     if [ "$DRY_RUN" -ne 0 ]; then
         printf '  Output: %s\n' "$final_path"
-        [ -n "$WIP_DIR" ] && printf '  WIP   : %s\n' "$WIP_DIR/${key}_$name"
+        [ -n "$IN_PROGRESS_DIR" ] && printf '  Waits : %s\n' "$IN_PROGRESS_DIR/${key}_$name"
         case $ORIGINALS in
-            move)   printf '  Then  : archive original to %s\n' "$ARCHIVE_DIR/$rel" ;;
-            delete) printf '  Then  : delete original\n' ;;
-            keep)   printf '  Then  : keep original\n' ;;
+            archive) printf '  Then  : archive original to %s\n' "$ARCHIVE_DIR/$rel" ;;
+            delete)  printf '  Then  : delete original\n' ;;
+            keep)    printf '  Then  : keep original\n' ;;
         esac
         [ "$HDR_CONVERT" -ne 0 ] && CNT_TM=$(( CNT_TM + 1 ))
         mark dry "would transcode"
@@ -1654,35 +1824,35 @@ process_one() {
 
     # --- Space checks ---
     local limit=0 need have
-    [ "$(( 10#$MAX_OUTPUT_PCT ))" -gt 0 ] && limit=$(( size * 10#$MAX_OUTPUT_PCT / 100 ))
+    [ "$(( 10#$GIVE_UP_AT ))" -gt 0 ] && limit=$(( size * 10#$GIVE_UP_AT / 100 ))
     need=$(( (limit > 0 ? limit : size) + 536870912 ))
     mkdir -p -- "$final_dir" || { mark fail "could not create $final_dir"; return; }
     have=$(free_bytes "${encode_path%/*}")
     if [[ $have =~ ^[0-9]+$ ]] && [ "$have" -lt "$need" ]; then
         mark skip "not enough free space in ${encode_path%/*} (need ~$(fmt_size "$need"), have $(fmt_size "$have"))"; return
     fi
-    if [ -n "$SCRATCH_DIR" ] && ! same_fs "$SCRATCH_DIR" "$final_dir"; then
+    if [ -n "$TEMP_DIR" ] && ! same_fs "$TEMP_DIR" "$final_dir"; then
         have=$(free_bytes "$final_dir")
         if [[ $have =~ ^[0-9]+$ ]] && [ "$have" -lt "$need" ]; then
             mark skip "not enough free space in $final_dir (need ~$(fmt_size "$need"), have $(fmt_size "$have"))"; return
         fi
     fi
 
-    # --- Claim (WIP move) ---
+    # --- Move the original to the in-progress dir ---
     local input=$src
-    if [ -n "$WIP_DIR" ]; then
-        local wip_path="$WIP_DIR/${key}_$name"
-        if [ -e "$wip_path" ]; then mark skip "already in the WIP dir: $wip_path"; return; fi
-        if ! same_fs "$src" "$WIP_DIR"; then
-            have=$(free_bytes "$WIP_DIR")
+    if [ -n "$IN_PROGRESS_DIR" ]; then
+        local wip_path="$IN_PROGRESS_DIR/${key}_$name"
+        if [ -e "$wip_path" ]; then mark skip "already in the in-progress dir: $wip_path"; return; fi
+        if ! same_fs "$src" "$IN_PROGRESS_DIR"; then
+            have=$(free_bytes "$IN_PROGRESS_DIR")
             if [[ $have =~ ^[0-9]+$ ]] && [ "$have" -lt "$size" ]; then
-                mark skip "not enough free space in WIP dir"; return
+                mark skip "not enough free space in the in-progress dir"; return
             fi
-            info "  Copying source to WIP dir (different filesystem)..."
+            info "  Copying original to the in-progress dir (different filesystem)..."
         fi
         if ! safe_move "$src" "$wip_path"; then
             [ -e "$src" ] && rm -f -- "$wip_path"
-            mark fail "could not move source to WIP dir"; return
+            mark fail "could not move the original to the in-progress dir"; return
         fi
         CLAIM_SRC=$src; CLAIM_WIP=$wip_path
         input=$wip_path
@@ -1766,7 +1936,7 @@ process_one() {
         return_claim
         printf '%s\t%s\n' "$size" "$rel" >> "$NOGAIN_LIST"
         rm -f -- "$ff_log"
-        mark nogain "output hit ${MAX_OUTPUT_PCT}% of the source size, encode stopped, original kept (will be skipped next time)"
+        mark nogain "output hit ${GIVE_UP_AT}% of the source size, encode stopped, original kept (will be skipped next time)"
         return
     fi
     if ! verify_output "$encode_path" "$PR_DUR_US"; then
@@ -1778,14 +1948,14 @@ process_one() {
 
     # --- Bring the output next to its final location ---
     if [ "$encode_path" != "$stage_path" ]; then
-        same_fs "$encode_path" "$final_dir" || info "  Copying output from scratch dir..."
+        same_fs "$encode_path" "$final_dir" || info "  Copying the new file from the temp dir..."
         if ! mv -f -- "$encode_path" "$stage_path"; then
             rm -f -- "$stage_path"
-            local kept="$SCRATCH_DIR/${key}_${out_name}"
+            local kept="$TEMP_DIR/${key}_${out_name}"
             mv -f -- "$encode_path" "$kept" 2>/dev/null || kept=$encode_path
             CUR_PARTS=()
             return_claim
-            mark fail "could not move output out of the scratch dir; finished file kept at $kept"
+            mark fail "could not move the new file out of the temp dir; it is kept at $kept"
             return
         fi
     fi
@@ -1828,16 +1998,16 @@ process_one() {
 # Run setup, scan, summary
 # ===========================================================================
 prepare_run() {
-    STATE_DIR="$SCAN_DIR/$STATE_DIR_NAME"
+    STATE_DIR="$INPUT_DIR/$STATE_DIR_NAME"
     # Keeps the no-gain list from runs before the rename. Run a library with
     # one version at a time while this happens, since locks live here too.
     if [ "$DRY_RUN" -eq 0 ]; then
-        migrate_dir "$SCAN_DIR/$OLD_STATE_DIR_NAME" "$STATE_DIR"
+        migrate_dir "$INPUT_DIR/$OLD_STATE_DIR_NAME" "$STATE_DIR"
     fi
     LOCK_DIR="$STATE_DIR/locks"
     NOGAIN_LIST="$STATE_DIR/no-gain.list"
-    HDR_LOG="$SCAN_DIR/$HDR_LOG_NAME"
-    MIN_BYTES=$(gib_to_bytes "$MIN_SIZE_GB")
+    HDR_LOG="$INPUT_DIR/$HDR_LOG_NAME"
+    MIN_BYTES=$(gib_to_bytes "$LARGER_THAN")
 
     if [ "$DRY_RUN" -eq 0 ]; then
         mkdir -p -- "$LOCK_DIR" || die "Cannot create $LOCK_DIR"
@@ -1855,22 +2025,22 @@ prepare_run() {
     resolve_tonemap
 
     [ "$ENCODER" = nvidia ] && ! nvidia_present && warn "No NVIDIA device detected; hevc_nvenc will probably fail."
-    if [ "$ENCODER" != cpu ] && [ "$HW_DECODE" = auto ] && [ "${ATTEMPTS[0]}" = sw ]; then
+    if [ "$ENCODER" != cpu ] && [ "$GPU_DECODE" = auto ] && [ "${ATTEMPTS[0]}" = sw ]; then
         warn "This ffmpeg lacks the GPU scaler for $ENCODER; using CPU decode + GPU encode."
     fi
-    if [ -n "$WIP_DIR" ] && ! same_fs "$SCAN_DIR" "$WIP_DIR"; then
-        warn "WIP dir is on a different filesystem: every source will be copied there and back."
+    if [ -n "$IN_PROGRESS_DIR" ] && ! same_fs "$INPUT_DIR" "$IN_PROGRESS_DIR"; then
+        warn "The in-progress dir is on a different filesystem: every original will be copied there and back."
     fi
     if [ "$ENCODER" != cpu ] && [ "$(( 10#$QUALITY ))" -lt 18 ]; then
-        warn "$(quality_label) $QUALITY on $(enc_name) is very high quality and may barely shrink files; the size guard will catch those."
+        warn "$(quality_label) $QUALITY on $(enc_name) is very high quality and may barely shrink files. --give-up-at catches those."
     fi
 }
 
 scan_files() {
     local d ext prune=() names=() path i key
     local -a order=() sorted_files=() sorted_sizes=()
-    for d in "$ARCHIVE_DIR" "$WIP_DIR" "$SCRATCH_DIR" "$OUTPUT_DIR"; do
-        if [[ -n $d && $d == "$SCAN_DIR"/* ]]; then prune+=(-o -path "$(glob_escape "$d")"); fi
+    for d in "$ARCHIVE_DIR" "$IN_PROGRESS_DIR" "$TEMP_DIR" "$OUTPUT_DIR"; do
+        if [[ -n $d && $d == "$INPUT_DIR"/* ]]; then prune+=(-o -path "$(glob_escape "$d")"); fi
     done
     # Unquoted on purpose: EXTENSIONS is a space-separated list
     for ext in $EXTENSIONS; do
@@ -1884,7 +2054,7 @@ scan_files() {
     while IFS= read -r -d '' path; do
         FILES+=("$path")
         SIZES+=("$(file_size "$path" || printf '0')")
-    done < <(find "$SCAN_DIR" -mindepth 1 \
+    done < <(find "$INPUT_DIR" -mindepth 1 \
                 \( -name '.*' "${prune[@]}" \) -prune -o \
                 -type f -size +"${MIN_BYTES}c" \( "${names[@]}" \) "${not_ours[@]}" \
                 -print0 2>/dev/null || true)
@@ -1920,22 +2090,22 @@ print_header() {
     local total_bytes=0 s
     for s in "${SIZES[@]}"; do total_bytes=$(( total_bytes + s )); done
     rule
-    printf '  Scan dir     : %s\n' "$SCAN_DIR"
-    printf '  Candidates   : %d file(s) over %s GiB, %s total\n' "$TOTAL" "$MIN_SIZE_GB" "$(fmt_size "$total_bytes")"
+    printf '  Input dir    : %s\n' "$INPUT_DIR"
+    printf '  Candidates   : %d file(s) larger than %s GiB, %s total\n' "$TOTAL" "$LARGER_THAN" "$(fmt_size "$total_bytes")"
     printf '  Encoder      : %s, %s %s, %s-bit, max height %s\n' "$(enc_name)" "$(quality_label)" "$QUALITY" "$BIT_DEPTH" \
         "$( [ "$(( 10#$MAX_HEIGHT ))" -gt 0 ] && printf '%s\n' "${MAX_HEIGHT}p" || printf '%s\n' source)"
-    if [ "$HDR_MODE" = skip ]; then
-        printf '  HDR          : skip and log\n'
+    if [ "$HDR" = skip ]; then
+        printf '  HDR          : skip and list them\n'
     elif [ -n "$TM_BACKEND" ]; then
         printf '  HDR          : to SDR BT.709 with %s, curve %s\n' "$TM_BACKEND" "$TM_CURVE"
     else
-        printf '  HDR          : %sskip and log, no working tone mapping filter%s\n' "$C_YEL" "$C_RST"
+        printf '  HDR          : %sskip and list them, no working tone mapping filter%s\n' "$C_YEL" "$C_RST"
     fi
     printf '  Originals    : %s\n' "$(desc_originals)"
     printf '  Output       : %s\n' "$(desc_output)"
-    [ -n "$SCRATCH_DIR" ] && printf '  Scratch      : %s\n' "$SCRATCH_DIR"
-    [ -n "$WIP_DIR" ]     && printf '  WIP          : %s\n' "$WIP_DIR"
-    [ "$LIMIT" -gt 0 ]       && printf '  Limit        : %d transcode(s)\n' "$LIMIT"
+    [ -n "$TEMP_DIR" ]        && printf '  Temp dir     : %s\n' "$TEMP_DIR"
+    [ -n "$IN_PROGRESS_DIR" ] && printf '  In-progress  : %s\n' "$IN_PROGRESS_DIR"
+    [ "$LIMIT" -gt 0 ]        && printf '  Limit        : %d file(s)\n' "$LIMIT"
     if [ "$DRY_RUN" -ne 0 ]; then
         printf '  %s*** DRY RUN: nothing will be changed ***%s\n' "$C_YEL" "$C_RST"
     else
@@ -1972,18 +2142,25 @@ print_summary() {
     log "run finished: done=$CNT_DONE tonemapped=$CNT_TM hdr_skipped=$CNT_HDR nogain=$CNT_NOGAIN skipped=$CNT_SKIP failed=$CNT_FAIL saved=$(( BYTES_IN - BYTES_OUT ))"
 }
 
-# shellcheck disable=SC2317,SC2329  # invoked via trap
-on_interrupt() {
-    trap '' INT TERM
-    printf '\n'
-    warn "Interrupted."
+# Undo whatever the current file left half done: a partial copy from a move,
+# half-written output, an original waiting in the in-progress dir, the lock.
+cleanup_current() {
     local p
+    undo_partial_move
     for p in "${CUR_PARTS[@]}"; do
         if [ -e "$p" ]; then rm -f -- "$p"; info "Removed partial file: $p"; fi
     done
     CUR_PARTS=()
     return_claim
     release_lock
+}
+
+# shellcheck disable=SC2317,SC2329  # invoked via trap
+on_interrupt() {
+    trap '' INT TERM
+    printf '\n'
+    warn "Interrupted."
+    cleanup_current
     [ -n "$CUR_REL" ] && log "interrupted during $CUR_REL"
     [ "$STARTED" -ne 0 ] && print_summary
     exit 130
@@ -1993,17 +2170,12 @@ on_interrupt() {
 # mid-file, clean up the same way Ctrl+C does so nothing is left half done.
 # shellcheck disable=SC2317,SC2329  # invoked via trap
 on_exit() {
-    local rc=$? p
+    local rc=$?
     [ "$rc" -ne 0 ] || return 0
-    if [ "${#CUR_PARTS[@]}" -ne 0 ] || [ -n "$CLAIM_WIP" ]; then
+    if [ "${#CUR_PARTS[@]}" -ne 0 ] || [ -n "$CLAIM_WIP" ] || [ -n "$MOVE_TO" ]; then
         warn "Stopped by an unexpected error (exit $rc) while working on $CUR_REL."
-        for p in "${CUR_PARTS[@]}"; do
-            if [ -e "$p" ]; then rm -f -- "$p"; info "Removed partial file: $p"; fi
-        done
-        CUR_PARTS=()
-        return_claim
     fi
-    release_lock
+    cleanup_current
 }
 
 # shellcheck disable=SC2317,SC2329  # invoked via trap
@@ -2043,7 +2215,7 @@ main() {
         if ! validate_settings; then
             local e
             for e in "${VALIDATION_ERRORS[@]}"; do err "$e"; done
-            printf '%s\n' "Run '$PROG --help' for options, or run it in a terminal without --yes for the settings screen." >&2
+            printf '%s\n' "See '$PROG --help', or run it in a terminal without --yes to fix these in the settings screen." >&2
             exit 1
         fi
     else
@@ -2051,14 +2223,14 @@ main() {
     fi
 
     prepare_run
-    info "Scanning $SCAN_DIR ..."
+    info "Scanning $INPUT_DIR ..."
     scan_files
     print_header
     if [ "$TOTAL" -eq 0 ]; then
-        info "Nothing to do: no matching files over $MIN_SIZE_GB GiB."
+        info "Nothing to do: no matching files larger than $LARGER_THAN GiB."
         exit 0
     fi
-    log "run started: $TOTAL candidate(s) in $SCAN_DIR, $(enc_name) $(quality_label)=$QUALITY height=$MAX_HEIGHT originals=$ORIGINALS"
+    log "run started: $TOTAL candidate(s) in $INPUT_DIR, $(enc_name) $(quality_label)=$QUALITY height=$MAX_HEIGHT originals=$ORIGINALS"
 
     STARTED=1
     RUN_T0=$SECONDS
