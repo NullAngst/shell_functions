@@ -49,7 +49,7 @@ A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data
 | `pw_manager.sh` | `pw_manager` | Menu-driven password manager. Vaults are GPG-encrypted tar archives (`.gpg` single password, `.gpg2` two-layer, two passwords), unpacked to RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`) while open. Search, add, and edit entries in a TUI, import/export CSV compatible with Bitwarden and KeePassXC, per-vault locking, rolling backups with a retention period. New vaults are added to the known-vaults list on their own. | `gpg`, `tar`, `gzip`; `python3` for CSV; `wl-copy` (Wayland) or `xclip`/`xsel` (X11) for clipboard |
 | `ripcd.sh` | `ripcd` | Interactive CD ripper. Pulls metadata, composers and cover art from MusicBrainz, supports multi-disc releases, offers to rip a hidden track before track 1, retries bad reads, resumes from the first failed track, writes a rip log, CUE sheet and checksums, and ReplayGain tags on FLAC. | `cdparanoia`, `curl`, `jq`, `eject`, `md5sum`; `flac` and `metaflac`, `lame`, or `oggenc` for the formats you pick |
 | `media_transcode.sh` | `media_transcode` | Batch-shrinks large video to HEVC in MKV, with optional downscaling, on CPU (libx265), NVIDIA (NVENC), or AMD/Intel (VAAPI). HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 (libplacebo on the GPU through Vulkan, or zscale on the CPU), BT.2020 SDR files are gamut mapped to BT.709. `--hdr skip` leaves them alone and logs them instead. No arguments opens a settings screen; flags or a saved profile plus `--yes` run it unattended (cron, systemd). See `media_transcode --help`, which starts with examples. | `ffmpeg`, `ffprobe`, `md5sum`; `flock` if you run more than one instance on the same library; for HDR, an ffmpeg built with libplacebo (plus a working Vulkan driver) or libzimg |
-| `appimage_contain.sh` | `AppImageContain` | Runs AppImages in a bubblewrap sandbox that only sees one folder of yours, which becomes the app's home. `AppImageContain FILE DIR [-p gaming]` makes a container, no arguments opens a menu to run, add, edit or remove one. Network, X11 and a menu entry can be switched per container. See below. | `bwrap`; `unsquashfs` (package `squashfs` or `squashfs-tools`), optional but recommended |
+| `appimage_contain.sh` | `AppImageContain` | Runs AppImages in a bubblewrap sandbox that only sees one folder of yours, which becomes the app's home. `AppImageContain FILE DIR [-p gaming]` makes a container, no arguments opens a menu to run, add, edit or remove one. Network, X11, filtered D-Bus, shared folders, environment variables, app arguments and a menu entry are set per container. See below. | `bwrap`; `unsquashfs` (package `squashfs` or `squashfs-tools`), optional but recommended; `xdg-dbus-proxy` only for `dbus=on` |
 | `system_update.sh` | `system_update` | Finds the native package manager (apt, dnf, yum, zypper, pacman plus yay/paru for AUR, apk, xbps, emerge, eopkg, or nix), runs its full upgrade, then its cleanup only if the upgrade went through, then updates Flatpak and Snap if they're installed. On read-only-root openSUSE (MicroOS, Aeon, Kalpa) it uses `transactional-update` instead. `-l` / `--log` also appends to `/var/log/system_update.log`. | root |
 | `ufw_tui.sh` | `ufw_tui` | Menu-driven front end for `ufw`: list, add, and remove rules, allow or deny by port (`80/tcp`) or source IP, set default policies, enable/disable/reload, or reset. | `ufw`, root |
 | `use_my_zsh.sh` | `use_my_zsh` | Installs zsh if it's missing, makes it the login shell for you and root, and installs the bundled `zshrc` for both. See below. | root |
@@ -212,6 +212,7 @@ Both only remove symlinks that point into the install directory, so nothing else
 
 - `bwrap` (bubblewrap). Flatpak already pulls it in on most desktops.
 - `unsquashfs`, so the AppImage can be unpacked without running anything from it. It works without it (see "How it unpacks"), but install it.
+- `xdg-dbus-proxy`, only for containers with `dbus=on`. Flatpak installs it too.
 - User namespaces enabled in the kernel, which they are on every mainstream distro.
 
 I'm on Tumbleweed, so in my case `sudo zypper install bubblewrap squashfs`. On Debian and Ubuntu it's `bubblewrap squashfs-tools`, it depends on your system.
@@ -219,17 +220,17 @@ I'm on Tumbleweed, so in my case `sudo zypper install bubblewrap squashfs`. On D
 ### Using it
 
 1. Make a container: `AppImageContain RE-Amped2-v0.6.4-Linux-x64.appimage ~/Games/Re-Amped2 -p gaming`. The folder becomes the app's home, and the container is named after it (`-n` picks another name).
-2. Put anything the app needs into that folder, a disc image, mods, whatever, since it can't see anywhere else.
+2. Put anything the app needs into that folder, a disc image, mods, whatever, since it can't see anywhere else. Or share it instead of copying it: `-S ~/ISOs` when making the container, or `-e Re-Amped2 share+=~/ISOs` later.
 3. Run `AppImageContain` for the menu, or `AppImageContain -r Re-Amped2` to start it directly.
-4. Options for the app itself go after `--`: `AppImageContain -r Re-Amped2 -- --install "Amped 2.iso"`. Paths in them are as the app sees them, so a file in the container folder is just `~/name`.
+4. Options for the app itself go after `--`: `AppImageContain -r Re-Amped2 -- --install "Amped 2.iso"`. Paths in them are as the app sees them, so a file in the container folder is just `~/name`. Options it needs every time go in its settings with `arg+=`, see below.
 
 `-m` when making one (or menu entry on in the edit menu) adds it to your applications menu, so it launches like anything else.
 
 The menu, `AppImageContain` with nothing after it:
 
 - a number runs that container, and you come back to the menu when it closes
-- `a` adds one, asking for the file, the folder, the profile, network and a menu entry
-- `e2` edits container 2: flip the profile, network, X11 or menu entry, swap in a new AppImage, or open a shell inside it
+- `a` adds one, asking for the file, the folder, the profile, network, D-Bus, one shared folder and a menu entry
+- `e2` edits container 2: flip the profile, network, X11, D-Bus or menu entry, add and remove shared folders, environment variables and app arguments, swap in a new AppImage, or open a shell inside it
 - `d2` removes container 2
 - `q` quits
 
@@ -244,9 +245,25 @@ Change a container without the menu with `-e NAME KEY=VALUE...`, and `-e NAME` a
 | `profile` | `app`, `gaming` | Controllers or not |
 | `net` | `on`, `off` | Off gives it a network of its own with nothing in it but loopback: no internet, no LAN, nothing listening on your machine's localhost |
 | `x11` | `on`, `off` | Off means Wayland only |
+| `dbus` | `on`, `off` | On lets it keep the screen awake and send notifications, and nothing else on D-Bus. See below |
 | `menu` | `on`, `off` | The applications menu entry |
+| `share+=PATH` | a folder or file, `:rw` on the end to allow writing | Shows it one more folder or file, read-only unless `:rw`. `share-=PATH` takes one off, `share=` clears them all |
+| `env+=KEY=VALUE` | any variable | Set every time it starts, over the defaults. `env-=KEY` takes one off, `env=` clears them all |
+| `arg+=ARG` | one argument | Passed to the app every time, before anything typed after `--`. `arg-=ARG` takes one off, `arg=` clears them all |
 
-For example, `AppImageContain -e Re-Amped2 net=off` once a game no longer needs to download anything. The settings live in `~/.config/appimage_contain/containers/NAME.conf`, plain text. If you move a container's folder, fix its `dir=` line there.
+For example:
+
+- `AppImageContain -e Re-Amped2 net=off` once a game no longer needs to download anything
+- `AppImageContain -e Re-Amped2 share+=~/ISOs` to show it your disc images, read-only, without copying them
+- `AppImageContain -e Re-Amped2 env+=SDL_VIDEODRIVER=wayland x11=off` to run an SDL2 game on Wayland and close X11 for it
+- `AppImageContain -e SomeElectronApp arg+=--no-sandbox` for an Electron app that won't start otherwise
+- `AppImageContain -e Re-Amped2 dbus=on` if the screen dims or locks while you play with only a controller
+
+Several go in one line, like the third example. Use one `arg+=` per argument, so an argument with spaces stays one argument.
+
+A shared folder shows up at the same path as on your machine, so `~/ISOs/game.iso` is the same file inside and out. One inside your home leaves an empty folder (or for a file, an empty file) of that name in the container's folder, since that's where it gets mounted. A share that isn't there when the app starts, like a drive that isn't plugged in, is skipped with a warning. You can't share your whole home folder or anything above it; that would defeat the point.
+
+The settings live in `~/.config/appimage_contain/containers/NAME.conf`, plain text. If you move a container's folder, fix its `dir=` line there.
 
 `AppImageContain -u NAME new.AppImage` swaps in a new version and leaves everything else in the folder alone, saves included. `-d NAME` takes it off the list and out of the menu, then asks whether to delete the folder too. Say no and the folder stays exactly as it was.
 
@@ -259,13 +276,15 @@ It gets:
 - `/dev/dri` (and the NVIDIA device nodes when there are any)
 - the Wayland socket, the X11 socket unless `x11=off`, and the PipeWire and PulseAudio sockets
 - the network unless `net=off`
+- anything you shared with `share+=`, read-only unless you said `:rw`
 - with `gaming`: `/dev/input`, `/dev/hidraw*` and `/run/udev`. `/dev/input` only hands over what your user can already open, which is gamepads, not keyboards.
+- with `dbus=on`: a filtered session bus that only reaches `org.freedesktop.ScreenSaver` and `org.freedesktop.Notifications`
 
 It doesn't get:
 
 - the rest of your home folder, other drives, `/mnt`, `/media`, or network mounts
-- D-Bus. So no notifications, tray icons, file picker portals, Discord rich presence, GameMode or KWallet. The session bus lets a program ask systemd to start commands outside any sandbox, so it stays out.
-- your environment. It's cleared, and only locale, terminal, display and `SDL_*` variables are passed in, so tokens and the SSH agent don't leak in.
+- the real D-Bus. So no tray icons, file picker portals, Discord rich presence, GameMode or KWallet, and without `dbus=on` no notifications or screen-awake either. The session bus lets a program ask systemd to start commands outside any sandbox, so it stays out.
+- your environment. It's cleared, and only locale, terminal, display and `SDL_*` variables are passed in, plus whatever you set with `env+=`, so tokens and the SSH agent don't leak in.
 - your machine-id. Each container gets a random one of its own.
 - a temp folder that lasts. `/tmp` is in RAM and empty on every launch.
 
@@ -275,9 +294,11 @@ DON'T POINT IT AT A FOLDER YOU CARE ABOUT. The app can read, change and delete e
 
 - This is namespaces, not a virtual machine. The kernel is shared, so a kernel exploit gets out. It stops an app from casually reading your files, which is the common case.
 - Either sound socket also lets the app record from your microphone.
-- Any X11 client can read the keystrokes and screen of other X11 windows. On a Wayland desktop that means other XWayland apps. If the app runs on Wayland, turn X11 off. SDL2 games use X11 by default; `SDL_VIDEODRIVER=wayland AppImageContain -r NAME` tries Wayland instead.
+- Any X11 client can read the keystrokes and screen of other X11 windows. On a Wayland desktop that means other XWayland apps. If the app runs on Wayland, turn X11 off. SDL2 games use X11 by default; `env+=SDL_VIDEODRIVER=wayland` makes them try Wayland, then `x11=off` once it works.
 - With the network on, the app can also reach services on your machine's localhost and Unix sockets in the abstract namespace. `net=off` closes both.
-- Electron apps may refuse to start because Chromium's own sandbox can't nest inside this one. If so, run them with `-- --no-sandbox`. Bubblewrap is the sandbox at that point.
+- Electron apps may refuse to start because Chromium's own sandbox can't nest inside this one. If so, give them `arg+=--no-sandbox`. Bubblewrap is the sandbox at that point.
+- A read-write share is as exposed as the container's own folder. The app can change or delete anything in it.
+- How `dbus=on` works: `xdg-dbus-proxy`, the same filter Flatpak uses, runs outside the sandbox and passes on only calls to the two services above. Everything else on your session bus is invisible to the app. The proxy stops when the app does. SDL games running under X11 ask through D-Bus, so they need this. Under Wayland, SDL asks the compositor directly.
 - AppImages that update themselves can't, since they can't see their own file. Use `-u`.
 - `hidraw` nodes are picked up at launch. Plug a DualShock or DualSense in before starting the game if you want gyro or the touchpad. Plain gamepad input hotplugs fine.
 - `-s NAME` opens a shell inside the sandbox with the same view as the app, for checking what it can see.
@@ -289,6 +310,10 @@ An AppImage is a small ELF runtime with a squashfs image glued on the end. `AppI
 Without `unsquashfs`, or for an AppImage that isn't squashfs inside (some newer ones use DwarFS), it falls back to the AppImage's own `--appimage-extract`, run inside a sandbox that sees a scratch folder and has no network. Older AppImages need `libfuse2` installed even for that, which is one more reason to have `unsquashfs`.
 
 The icon for the menu entry is also copied from inside a sandbox that only sees the app's folder, so an icon symlinked to one of your files copies nothing.
+
+### Tests
+
+`bash tests/appimage_contain_test.sh` tests it without touching your real home folder or container list. The first half checks the ELF reading, names, settings, the folder-safety check and the settings file. The second half builds a fake AppImage and runs it in real sandboxes, then checks what it could see: the rest of your home, shares, environment, network, machine-id and D-Bus. That half needs `bwrap`, `mksquashfs` and `unsquashfs` (and `dbus-daemon`, `dbus-send` and `xdg-dbus-proxy` for the D-Bus part), and skips itself without them. GitHub Actions runs shellcheck on every script and runs these tests on every push to main and every pull request.
 
 ## Included shell config (`zshrc` / `bashrc`)
 

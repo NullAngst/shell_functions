@@ -9,7 +9,7 @@
 # Usage:
 #   AppImageContain                          menu: run, add, edit or remove
 #   AppImageContain FILE DIR [-p gaming|app] [-g] [-a] [-n NAME] [-N] [-X] [-m]
-#                                            make a container
+#                   [-b] [-S PATH[:rw]]...   make a container
 #   AppImageContain -l                       list containers
 #   AppImageContain -r NAME [-- ARGS]        run one, ARGS go to the app
 #   AppImageContain -e NAME [KEY=VALUE...]   show or change settings
@@ -20,8 +20,12 @@
 # DIR becomes the app's home folder. The unpacked AppImage lives in
 # DIR/.appimage_contain/app and is mounted at /opt/app inside.
 
-# Strict mode and exit would leak into the calling shell, so refuse to be sourced.
-(return 0 2>/dev/null) && { printf 'AppImageContain: run this as a command, do not source it\n' >&2; return 1; }
+# Strict mode and exit would leak into the calling shell, so refuse to be
+# sourced. The tests source it on purpose, with APPIMAGE_CONTAIN_LIB=1.
+if (return 0 2>/dev/null) && [ -z "${APPIMAGE_CONTAIN_LIB:-}" ]; then
+    printf 'AppImageContain: run this as a command, do not source it\n' >&2
+    return 1
+fi
 
 set -euo pipefail
 
@@ -35,15 +39,22 @@ DESKTOP_PREFIX=appimage_contain_
 META=.appimage_contain
 APP_MOUNT=/opt/app
 SANDBOX_PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
-SETTINGS="profile net x11 menu"
+SETTINGS="profile net x11 dbus menu share env arg"
+# The only D-Bus services a container with dbus=on can talk to: keeping the
+# screen awake, and desktop notifications
+DBUS_TALK=(org.freedesktop.ScreenSaver org.freedesktop.Notifications)
 
 # Paths being written that should go if the script dies halfway
 partial=""
 partial_work=""
 
-# The loaded container (reg_read fills these) and the bwrap argument list
-c_name="" c_dir="" c_profile="" c_net="" c_x11="" c_menu=""
+# The loaded container (reg_read fills these) and the bwrap argument list.
+# c_shares holds "ro:/path" or "rw:/path", c_envs "KEY=VALUE", c_args one
+# argument each.
+c_name="" c_dir="" c_profile="" c_net="" c_x11="" c_dbus="" c_menu=""
+c_shares=() c_envs=() c_args=()
 bw=()
+dbus_fd=""
 names=()
 picked=""
 
@@ -64,9 +75,16 @@ usage() {
     printf '  -N              no network\n'
     printf '  -X              no X11, Wayland only\n'
     printf '  -m              add it to the applications menu\n'
-    printf '\nSettings for -e: profile=gaming|app net=on|off x11=on|off menu=on|off\n'
-    printf '\nDIR becomes the app'"'"'s home folder, and it sees nothing else of yours.\n'
-    printf 'Put files the app needs (a disc image, mods) in DIR.\n'
+    printf '  -b              let it keep the screen awake and send notifications (D-Bus)\n'
+    printf '  -S PATH[:rw]    show it one more folder or file, read-only unless :rw.\n'
+    printf '                  Use it as many times as you like\n'
+    printf '\nSettings for -e:\n'
+    printf '  profile=gaming|app  net=on|off  x11=on|off  dbus=on|off  menu=on|off\n'
+    printf '  share+=PATH[:rw]  share-=PATH  share=       add, remove, clear shared folders\n'
+    printf '  env+=KEY=VALUE    env-=KEY     env=         add, remove, clear environment variables\n'
+    printf '  arg+=ARG          arg-=ARG     arg=         add, remove, clear arguments for the app\n'
+    printf '\nDIR becomes the app'"'"'s home folder, and it sees nothing else of yours\n'
+    printf 'except what you share. Put files the app needs (a disc image, mods) in DIR.\n'
 }
 
 die() {
@@ -131,10 +149,13 @@ self_path() {
 # True when DIR is /, $HOME, or a folder that holds $HOME. Those are never
 # a container folder, and never deleted.
 unsafe_dir() {
-    local home
+    local home p="${1%/}"
+    # "/" trims to empty, and bash doesn't match "${1%/}"/* when that
+    # expansion is empty, so / is caught here before the pattern
+    [ -n "$p" ] || return 0
     home="$(abs_dir "$HOME")"
     case "$home/" in
-        "${1%/}"/*) return 0 ;;
+        "$p"/*) return 0 ;;
     esac
     return 1
 }
@@ -161,6 +182,20 @@ valid_name() {
     return 0
 }
 
+# valid_env KEY=VALUE: a usable variable name, and no newline anywhere, since
+# the settings file is one line per entry
+valid_env() {
+    case "$1" in
+        *$'\n'*) return 1 ;;
+        [A-Za-z_]*=*) ;;
+        *) return 1 ;;
+    esac
+    case "${1%%=*}" in
+        *[!A-Za-z0-9_]*) return 1 ;;
+    esac
+    return 0
+}
+
 name_from_dir() {
     local d="${1%/}"
     printf '%s' "${d##*/}" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_'
@@ -179,7 +214,7 @@ norm_value() {
                 *) return 1 ;;
             esac
             ;;
-        net|x11|menu)
+        net|x11|dbus|menu)
             case "$2" in
                 on|yes|y|1|true) printf 'on\n' ;;
                 off|no|n|0|false) printf 'off\n' ;;
@@ -196,14 +231,24 @@ reg_read() {
     local f key value
     f="$(reg_file "$1")"
     [ -f "$f" ] || return 1
-    c_name="$1" c_dir="" c_profile=app c_net=on c_x11=on c_menu=off
+    c_name="$1" c_dir="" c_profile=app c_net=on c_x11=on c_dbus=off c_menu=off
+    c_shares=() c_envs=() c_args=()
     while IFS='=' read -r key value; do
         case "$key" in
             dir) c_dir="$value" ;;
             profile) c_profile="$(norm_value profile "$value")" || return 2 ;;
             net) c_net="$(norm_value net "$value")" || return 2 ;;
             x11) c_x11="$(norm_value x11 "$value")" || return 2 ;;
+            dbus) c_dbus="$(norm_value dbus "$value")" || return 2 ;;
             menu) c_menu="$(norm_value menu "$value")" || return 2 ;;
+            share)
+                case "$value" in
+                    ro:/*|rw:/*) c_shares+=("$value") ;;
+                    *) return 2 ;;
+                esac
+                ;;
+            env) valid_env "$value" || return 2; c_envs+=("$value") ;;
+            arg) c_args+=("$value") ;;
         esac
     done <"$f"
     case "$c_dir" in
@@ -223,16 +268,27 @@ load_or_die() {
 }
 
 reg_write() {
-    local f
+    local f item
     f="$(reg_file "$c_name")"
     mkdir -p -- "$REG_DIR"
     {
         printf '# %s container. Plain text, safe to edit by hand.\n' "$prog"
+        printf '# share=ro:PATH or rw:PATH, env=KEY=VALUE and arg=ARG can repeat.\n'
         printf 'dir=%s\n' "$c_dir"
         printf 'profile=%s\n' "$c_profile"
         printf 'net=%s\n' "$c_net"
         printf 'x11=%s\n' "$c_x11"
+        printf 'dbus=%s\n' "$c_dbus"
         printf 'menu=%s\n' "$c_menu"
+        for item in "${c_shares[@]}"; do
+            printf 'share=%s\n' "$item"
+        done
+        for item in "${c_envs[@]}"; do
+            printf 'env=%s\n' "$item"
+        done
+        for item in "${c_args[@]}"; do
+            printf 'arg=%s\n' "$item"
+        done
     } >"$f.tmp"
     mv -- "$f.tmp" "$f"
 }
@@ -435,26 +491,89 @@ remove_desktop() {
 
 # ---------------------------------------------------------------- the sandbox
 
+# link_target DIR TARGET: the absolute path a symlink in DIR pointing at
+# TARGET leads to, with leading ../ and ./ worked out
+link_target() {
+    local base="${1%/}" t="$2"
+    case "$t" in
+        /*) printf '%s\n' "$t"; return 0 ;;
+    esac
+    while :; do
+        case "$t" in
+            ../*) t="${t#../}" base="${base%/*}" ;;
+            ./*) t="${t#./}" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s/%s\n' "$base" "$t"
+}
+
 # DNS: /etc/resolv.conf is often a symlink into /run (netconfig on openSUSE,
 # systemd-resolved, NetworkManager). /run is empty inside, so bind its target.
 add_dns() {
-    local t base=/etc
+    local t
     [ -L /etc/resolv.conf ] || return 0
-    t="$(readlink /etc/resolv.conf)"
-    case "$t" in
-        /*) ;;
-        *)
-            while :; do
-                case "$t" in
-                    ../*) t="${t#../}" base="${base%/*}" ;;
-                    ./*) t="${t#./}" ;;
-                    *) break ;;
-                esac
-            done
-            t="$base/$t"
-            ;;
-    esac
+    t="$(link_target /etc "$(readlink /etc/resolv.conf)")"
     bw+=(--ro-bind-try "$t" "$t")
+}
+
+# Filtered D-Bus: xdg-dbus-proxy (the filter Flatpak uses) runs outside the
+# sandbox and passes on only calls to DBUS_TALK. It exits when the sandbox
+# does, because bwrap holds the read end of its --fd pipe through --sync-fd.
+add_dbus() {
+    local rt="$1" addr="${DBUS_SESSION_BUS_ADDRESS:-}" dir sock f pid name
+    local talk=()
+    command -v xdg-dbus-proxy >/dev/null 2>&1 || die "dbus=on needs xdg-dbus-proxy (Flatpak installs it, or the package xdg-dbus-proxy)"
+    if [ -z "$addr" ] && [ -S "$rt/bus" ]; then
+        addr="unix:path=$rt/bus"
+    fi
+    [ -n "$addr" ] || die "dbus=on, but this session has no D-Bus to pass through"
+
+    dir="$rt/appimage_contain"
+    mkdir -p -- "$dir"
+    chmod 700 "$dir"
+    # Sockets left behind by runs that have ended
+    for f in "$dir/$c_name".*.bus; do
+        [ -e "$f" ] || continue
+        pid="${f%.bus}"
+        pid="${pid##*.}"
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if ! kill -0 "$pid" 2>/dev/null; then
+            rm -f -- "$f"
+        fi
+    done
+
+    # BASHPID, not $$: from the menu this runs in a subshell, and that
+    # subshell's PID is the one bwrap takes over
+    sock="$dir/$c_name.$BASHPID.bus"
+    rm -f -- "$sock"
+    for name in "${DBUS_TALK[@]}"; do
+        talk+=("--talk=$name")
+    done
+    exec {dbus_fd}< <(exec xdg-dbus-proxy "$addr" "$sock" --filter "${talk[@]}" --fd=1)
+    IFS= read -r -n 1 -t 10 -u "$dbus_fd" _ || die "xdg-dbus-proxy didn't start"
+    [ -S "$sock" ] || die "xdg-dbus-proxy started but made no socket at $sock"
+    bw+=(--sync-fd "$dbus_fd" --ro-bind "$sock" "$rt/bus"
+         --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$rt/bus")
+}
+
+# Extra folders and files. Missing ones (an unplugged drive) are skipped
+# with a warning, so the app still starts.
+add_shares() {
+    local item path
+    for item in "${c_shares[@]}"; do
+        path="${item#*:}"
+        if [ ! -e "$path" ]; then
+            warn "shared $path isn't there, skipping it"
+            continue
+        fi
+        case "$item" in
+            rw:*) bw+=(--bind "$path" "$path") ;;
+            *) bw+=(--ro-bind "$path" "$path") ;;
+        esac
+    done
 }
 
 # build_sandbox run|shell: fill bw for the loaded container
@@ -499,6 +618,9 @@ build_sandbox() {
          --bind "$c_dir" "$HOME"
          --bind "$c_dir/$META/app" "$APP_MOUNT"
          --chdir "$HOME")
+
+    # After the home bind, so a share inside your home lands on top of it
+    add_shares
 
     # A machine-id of its own, so the app can't fingerprint this PC with yours
     bw+=(--dir /var/lib/dbus --ro-bind "$c_dir/$META/machine-id" /var/lib/dbus/machine-id)
@@ -566,6 +688,15 @@ build_sandbox() {
         done
         bw+=(--ro-bind-try /run/udev /run/udev)
     fi
+
+    if [ "$c_dbus" = on ]; then
+        add_dbus "$rt"
+    fi
+
+    # Last, so they win over the defaults above
+    for var in "${c_envs[@]}"; do
+        bw+=(--setenv "${var%%=*}" "${var#*=}")
+    done
 }
 
 check_container() {
@@ -578,9 +709,197 @@ check_container() {
 
 # ---------------------------------------------------------------- commands
 
+# ---------------------------------------------------------------- settings
+
+share_label() {
+    case "$1" in
+        rw:*) printf '%s (read-write)\n' "${1#rw:}" ;;
+        *) printf '%s (read-only)\n' "${1#*:}" ;;
+    esac
+}
+
+# share_path PATH: absolute, with symlinked folders worked out when it exists
+share_path() {
+    local path
+    path="$(expand_tilde "$1")"
+    if [ -d "$path" ]; then
+        abs_dir "$path"
+    elif [ -e "$path" ]; then
+        abs_file "$path"
+    else
+        printf '%s\n' "${path%/}"
+    fi
+}
+
+# share_add PATH[:ro|:rw]
+share_add() {
+    local v="$1" mode=ro path item kept=()
+    case "$v" in
+        *:rw) mode=rw path="${v%:rw}" ;;
+        *:ro) path="${v%:ro}" ;;
+        *) path="$v" ;;
+    esac
+    case "$path" in
+        *$'\n'*) die "paths with a newline in them aren't supported" ;;
+    esac
+    path="$(share_path "$path")"
+    [ -e "$path" ] || die "nothing at \"$path\" to share"
+    if unsafe_dir "$path"; then
+        die "sharing $path would show the app your whole home folder"
+    fi
+    for item in "${c_shares[@]}"; do
+        if [ "${item#*:}" != "$path" ]; then
+            kept+=("$item")
+        fi
+    done
+    c_shares=("${kept[@]}" "$mode:$path")
+}
+
+share_remove() {
+    local path item kept=() found=0
+    path="${1%:rw}"
+    path="${path%:ro}"
+    path="$(share_path "$path")"
+    for item in "${c_shares[@]}"; do
+        if [ "${item#*:}" = "$path" ]; then
+            found=1
+        else
+            kept+=("$item")
+        fi
+    done
+    [ "$found" -eq 1 ] || die "$path isn't shared with $c_name"
+    c_shares=("${kept[@]}")
+}
+
+env_add() {
+    local item kept=()
+    valid_env "$1" || die "env+= takes KEY=VALUE with a plain variable name, not \"$1\""
+    for item in "${c_envs[@]}"; do
+        if [ "${item%%=*}" != "${1%%=*}" ]; then
+            kept+=("$item")
+        fi
+    done
+    c_envs=("${kept[@]}" "$1")
+}
+
+env_remove() {
+    local key="${1%%=*}" item kept=() found=0
+    for item in "${c_envs[@]}"; do
+        if [ "${item%%=*}" = "$key" ]; then
+            found=1
+        else
+            kept+=("$item")
+        fi
+    done
+    [ "$found" -eq 1 ] || die "$key isn't set for $c_name"
+    c_envs=("${kept[@]}")
+}
+
+arg_add() {
+    case "$1" in
+        '') die "arg+= needs an argument" ;;
+        *$'\n'*) die "arguments with a newline in them aren't supported" ;;
+    esac
+    c_args+=("$1")
+}
+
+arg_remove() {
+    local item kept=() found=0
+    for item in "${c_args[@]}"; do
+        if [ "$item" = "$1" ]; then
+            found=1
+        else
+            kept+=("$item")
+        fi
+    done
+    [ "$found" -eq 1 ] || die "\"$1\" isn't one of $c_name's arguments"
+    c_args=("${kept[@]}")
+}
+
+# change_setting KEY VALUE on the loaded container. KEY is a setting name,
+# or share/env/arg with + (add), - (remove) or nothing (clear the list).
+change_setting() {
+    local key="$1" value="$2" norm
+    case "$key" in
+        profile|net|x11|dbus|menu)
+            norm="$(norm_value "$key" "$value")" || {
+                if [ "$key" = profile ]; then
+                    die "profile is gaming or app, not \"$value\""
+                fi
+                die "$key is on or off, not \"$value\""
+            }
+            case "$key" in
+                profile) c_profile="$norm" ;;
+                net) c_net="$norm" ;;
+                x11) c_x11="$norm" ;;
+                dbus) c_dbus="$norm" ;;
+                menu) c_menu="$norm" ;;
+            esac
+            ;;
+        share+) share_add "$value" ;;
+        share-) share_remove "$value" ;;
+        env+) env_add "$value" ;;
+        env-) env_remove "$value" ;;
+        arg+) arg_add "$value" ;;
+        arg-) arg_remove "$value" ;;
+        share|env|arg)
+            [ -z "$value" ] || die "$key= only clears the list. Add one with $key+=, remove one with $key-="
+            case "$key" in
+                share) c_shares=() ;;
+                env) c_envs=() ;;
+                arg) c_args=() ;;
+            esac
+            ;;
+        *) die "no setting called \"$key\". Settings: $SETTINGS" ;;
+    esac
+}
+
+toggle_setting() {
+    if [ "$2" = on ]; then
+        change_setting "$1" off
+    else
+        change_setting "$1" on
+    fi
+}
+
+save_container() {
+    reg_write
+    if [ "$c_menu" = on ]; then
+        write_desktop
+    else
+        remove_desktop
+    fi
+}
+
+change_and_save() {
+    change_setting "$1" "$2"
+    save_container
+}
+
+show_settings() {
+    local item
+    printf '%s (%s)\n' "$c_name" "$c_dir"
+    printf '  profile=%s\n  net=%s\n  x11=%s\n  dbus=%s\n  menu=%s\n' \
+        "$c_profile" "$c_net" "$c_x11" "$c_dbus" "$c_menu"
+    for item in "${c_shares[@]}"; do
+        printf '  share=%s\n' "$(share_label "$item")"
+    done
+    for item in "${c_envs[@]}"; do
+        printf '  env=%s\n' "$item"
+    done
+    for item in "${c_args[@]}"; do
+        printf '  arg=%s\n' "$item"
+    done
+}
+
+# ---------------------------------------------------------------- commands
+
+# cmd_create FILE DIR NAME [SHARE...]: the other settings come from c_profile,
+# c_net, c_x11, c_dbus and c_menu, which the caller sets
 cmd_create() {
-    local file="$1" dir="$2" name="$3"
-    c_profile="$4" c_net="$5" c_x11="$6" c_menu="$7"
+    local file="$1" dir="$2" name="$3" s
+    shift 3
+    c_shares=() c_envs=() c_args=()
 
     [ -f "$file" ] || die "\"$file\" is not a file"
     file="$(abs_file "$file")"
@@ -603,6 +922,10 @@ cmd_create() {
     if [ -e "$dir/$META/app" ] || [ -L "$dir/$META/app" ]; then
         die "$dir already holds a container. To put a new version in it, use $prog -u NAME FILE"
     fi
+    # Before unpacking, so a mistyped path stops it early
+    for s in "$@"; do
+        share_add "$s"
+    done
 
     mkdir -p -- "$dir/$META"
     if [ ! -s "$dir/$META/machine-id" ]; then
@@ -618,7 +941,14 @@ cmd_create() {
     fi
 
     printf 'Made %s in %s (profile %s, network %s)\n' "$c_name" "$c_dir" "$c_profile" "$c_net"
-    printf 'That folder is its home. It sees nothing else of yours, so put anything it needs in there.\n'
+    if [ "${#c_shares[@]}" -gt 0 ]; then
+        printf 'That folder is its home. Besides it, it sees only what you shared:\n'
+        for s in "${c_shares[@]}"; do
+            printf '  %s\n' "$(share_label "$s")"
+        done
+    else
+        printf 'That folder is its home. It sees nothing else of yours, so put anything it needs in there.\n'
+    fi
     printf 'Run it with: %s -r %s   (or %s for the menu)\n' "$prog" "$c_name" "$prog"
 }
 
@@ -652,7 +982,7 @@ cmd_run() {
     load_or_die "$name"
     check_container
     build_sandbox run
-    exec bwrap "${bw[@]}" "$APP_MOUNT/AppRun" "$@"
+    exec bwrap "${bw[@]}" "$APP_MOUNT/AppRun" "${c_args[@]}" "$@"
 }
 
 cmd_shell() {
@@ -664,37 +994,6 @@ cmd_shell() {
     ps1="[$c_name] "'\w \$ '
     printf 'Shell inside %s. The app is in %s, exit to leave.\n' "$c_name" "$APP_MOUNT"
     exec bwrap "${bw[@]}" --setenv PS1 "$ps1" bash --norc -i
-}
-
-show_settings() {
-    printf '%s (%s)\n' "$c_name" "$c_dir"
-    printf '  profile=%s\n  net=%s\n  x11=%s\n  menu=%s\n' "$c_profile" "$c_net" "$c_x11" "$c_menu"
-}
-
-change_setting() {
-    local key="$1" value
-    value="$(norm_value "$key" "$2")" || {
-        case "$key" in
-            profile) die "profile is gaming or app, not \"$2\"" ;;
-            net|x11|menu) die "$key is on or off, not \"$2\"" ;;
-            *) die "no setting called \"$key\". Settings: $SETTINGS" ;;
-        esac
-    }
-    case "$key" in
-        profile) c_profile="$value" ;;
-        net) c_net="$value" ;;
-        x11) c_x11="$value" ;;
-        menu) c_menu="$value" ;;
-    esac
-}
-
-save_container() {
-    reg_write
-    if [ "$c_menu" = on ]; then
-        write_desktop
-    else
-        remove_desktop
-    fi
 }
 
 cmd_edit() {
@@ -712,7 +1011,7 @@ cmd_edit() {
     for pair in "$@"; do
         case "$pair" in
             *=*) change_setting "${pair%%=*}" "${pair#*=}" ;;
-            *) die "settings go as KEY=VALUE, like net=off, not \"$pair\"" ;;
+            *) die "settings go as KEY=VALUE, like net=off or share+=~/ISOs, not \"$pair\"" ;;
         esac
     done
     save_container
@@ -813,25 +1112,93 @@ pick() {
 }
 
 menu_add() {
-    local file dir name profile=app net=on menu=off ans
+    local file dir name ans shares=()
+    c_profile=app c_net=on c_x11=on c_dbus=off c_menu=off
     file="$(expand_tilde "$(ask 'AppImage file: ')")"
     [ -n "$file" ] || return 0
-    dir="$(expand_tilde "$(ask 'Folder for it (the only one it will see): ')")"
+    dir="$(expand_tilde "$(ask 'Folder for it (its home, and all it sees of yours): ')")"
     [ -n "$dir" ] || return 0
     ans="$(ask 'Profile: g = gaming (controllers), a = app [a]: ')"
     case "$ans" in
-        g*|G*) profile=gaming ;;
+        g*|G*) c_profile=gaming ;;
     esac
     ans="$(ask 'Allow network? [Y/n]: ')"
     case "$ans" in
-        n*|N*) net=off ;;
+        n*|N*) c_net=off ;;
     esac
+    ans="$(ask 'Let it keep the screen awake and send notifications (D-Bus)? [y/N]: ')"
+    case "$ans" in
+        y*|Y*) c_dbus=on ;;
+    esac
+    ans="$(ask 'Share another folder with it, read-only (blank for none, :rw to allow writing): ')"
+    if [ -n "$ans" ]; then
+        shares+=("$ans")
+    fi
     ans="$(ask 'Add it to the applications menu? [y/N]: ')"
     case "$ans" in
-        y*|Y*) menu=on ;;
+        y*|Y*) c_menu=on ;;
     esac
     name="$(ask "Name [$(name_from_dir "$dir")]: ")"
-    cmd_create "$file" "$dir" "$name" "$profile" "$net" on "$menu"
+    cmd_create "$file" "$dir" "$name" "${shares[@]}"
+}
+
+# edit_list share|env|arg: add and remove entries of one list setting
+edit_list() {
+    local kind="$1" ans n value title prompt i items=()
+    case "$kind" in
+        share) title='Shared folders and files' prompt='Folder or file to share (read-only, add :rw to allow writing): ' ;;
+        env) title='Environment variables' prompt='KEY=VALUE: ' ;;
+        arg) title='App arguments' prompt='Argument: ' ;;
+    esac
+    while :; do
+        case "$kind" in
+            share) items=("${c_shares[@]}") ;;
+            env) items=("${c_envs[@]}") ;;
+            arg) items=("${c_args[@]}") ;;
+        esac
+        printf '\n%s for %s\n' "$title" "$c_name"
+        if [ "${#items[@]}" -eq 0 ]; then
+            printf '  (none)\n'
+        fi
+        for i in "${!items[@]}"; do
+            if [ "$kind" = share ]; then
+                printf '  %s) %s\n' "$((i + 1))" "$(share_label "${items[i]}")"
+            else
+                printf '  %s) %s\n' "$((i + 1))" "${items[i]}"
+            fi
+        done
+        printf '  a) Add   d NUMBER) Remove   b) Back\n'
+        ans="$(ask '> ')"
+        case "$ans" in
+            a|A)
+                value="$(ask "$prompt")"
+                if [ -n "$value" ]; then
+                    run_action change_and_save "$kind+" "$value"
+                    load_or_die "$c_name"
+                fi
+                ;;
+            [dD]*)
+                n="${ans#?}"
+                n="${n// /}"
+                case "$n" in
+                    ''|*[!0-9]*) printf 'Remove which one? Like d1.\n'; continue ;;
+                esac
+                if [ "$n" -lt 1 ] || [ "$n" -gt "${#items[@]}" ]; then
+                    printf 'There is no %s.\n' "$n"
+                    continue
+                fi
+                value="${items[n - 1]}"
+                case "$kind" in
+                    share) value="${value#*:}" ;;
+                    env) value="${value%%=*}" ;;
+                esac
+                run_action change_and_save "$kind-" "$value"
+                load_or_die "$c_name"
+                ;;
+            b|B|q|Q|'') return 0 ;;
+            *) printf 'a, d NUMBER, or b.\n' ;;
+        esac
+    done
 }
 
 menu_edit() {
@@ -839,28 +1206,43 @@ menu_edit() {
     load_or_die "$1"
     while :; do
         printf '\nEditing %s (%s)\n' "$c_name" "$c_dir"
-        printf '  1) Profile     %s\n' "$c_profile"
-        printf '  2) Network     %s\n' "$c_net"
-        printf '  3) X11         %s\n' "$c_x11"
-        printf '  4) Menu entry  %s\n' "$c_menu"
-        printf '  5) Swap in a new AppImage\n'
-        printf '  6) Open a shell inside it\n'
-        printf '  b) Back\n'
+        printf '   1) Profile          %s\n' "$c_profile"
+        printf '   2) Network          %s\n' "$c_net"
+        printf '   3) X11              %s\n' "$c_x11"
+        printf '   4) D-Bus            %s  (keep the screen awake, notifications)\n' "$c_dbus"
+        printf '   5) Menu entry       %s\n' "$c_menu"
+        printf '   6) Shared folders   %s\n' "${#c_shares[@]}"
+        printf '   7) Environment      %s\n' "${#c_envs[@]}"
+        printf '   8) App arguments    %s\n' "${#c_args[@]}"
+        printf '   9) Swap in a new AppImage\n'
+        printf '  10) Open a shell inside it\n'
+        printf '   b) Back\n'
         ans="$(ask '> ')"
         case "$ans" in
-            1) if [ "$c_profile" = gaming ]; then change_setting profile app; else change_setting profile gaming; fi; save_container ;;
-            2) if [ "$c_net" = on ]; then change_setting net off; else change_setting net on; fi; save_container ;;
-            3) if [ "$c_x11" = on ]; then change_setting x11 off; else change_setting x11 on; fi; save_container ;;
-            4) if [ "$c_menu" = on ]; then change_setting menu off; else change_setting menu on; fi; save_container ;;
-            5)
+            1)
+                if [ "$c_profile" = gaming ]; then
+                    change_setting profile app
+                else
+                    change_setting profile gaming
+                fi
+                save_container
+                ;;
+            2) toggle_setting net "$c_net"; save_container ;;
+            3) toggle_setting x11 "$c_x11"; save_container ;;
+            4) toggle_setting dbus "$c_dbus"; save_container ;;
+            5) toggle_setting menu "$c_menu"; save_container ;;
+            6) edit_list share ;;
+            7) edit_list env ;;
+            8) edit_list arg ;;
+            9)
                 file="$(expand_tilde "$(ask 'New AppImage file: ')")"
                 if [ -n "$file" ]; then
                     run_action cmd_update "$c_name" "$file"
                 fi
                 ;;
-            6) run_action cmd_shell "$c_name" ;;
+            10) run_action cmd_shell "$c_name" ;;
             b|B|q|Q|'') return 0 ;;
-            *) printf 'Pick 1 to 6, or b.\n' ;;
+            *) printf 'Pick 1 to 10, or b.\n' ;;
         esac
     done
 }
@@ -890,8 +1272,8 @@ cmd_menu() {
 # ---------------------------------------------------------------- main
 
 main() {
-    local mode="" target="" profile="" name="" net=on x11=on menu=off make_opts=0
-    local opt prev args=()
+    local mode="" target="" profile="" name="" net=on x11=on dbus=off menu=off make_opts=0
+    local opt prev args=() shares=()
 
     set_mode() {
         if [ -n "$mode" ]; then
@@ -904,7 +1286,7 @@ main() {
     # before the options, so options and plain arguments are taken in turns
     while [ "$#" -gt 0 ]; do
         OPTIND=1
-        while getopts ':p:agn:NXmlr:e:u:s:d:h-:' opt; do
+        while getopts ':p:agn:NXmbS:lr:e:u:s:d:h-:' opt; do
             case "$opt" in
                 p) profile="$(norm_value profile "$OPTARG")" || die "profile is gaming or app, not \"$OPTARG\""; make_opts=1 ;;
                 a) profile=app; make_opts=1 ;;
@@ -913,6 +1295,8 @@ main() {
                 N) net=off; make_opts=1 ;;
                 X) x11=off; make_opts=1 ;;
                 m) menu=on; make_opts=1 ;;
+                b) dbus=on; make_opts=1 ;;
+                S) shares+=("$OPTARG"); make_opts=1 ;;
                 l) set_mode list ;;
                 r) set_mode run; target="$OPTARG" ;;
                 e) set_mode edit; target="$OPTARG" ;;
@@ -944,7 +1328,7 @@ main() {
     done
 
     if [ "$make_opts" -eq 1 ] && [ -n "$mode" ]; then
-        die "-p -g -a -n -N -X -m are for making a container. To change one, use -e NAME net=off and so on"
+        die "-p -g -a -n -N -X -m -b -S are for making a container. To change one, use -e NAME net=off, share+=PATH and so on"
     fi
 
     check_deps
@@ -957,7 +1341,10 @@ main() {
                     [ "$make_opts" -eq 0 ] || die "making a container needs FILE and DIR"
                     cmd_menu
                     ;;
-                2) cmd_create "${args[0]}" "${args[1]}" "$name" "${profile:-app}" "$net" "$x11" "$menu" ;;
+                2)
+                    c_profile="${profile:-app}" c_net="$net" c_x11="$x11" c_dbus="$dbus" c_menu="$menu"
+                    cmd_create "${args[0]}" "${args[1]}" "$name" "${shares[@]}"
+                    ;;
                 *) usage >&2; exit 1 ;;
             esac
             ;;
@@ -982,4 +1369,6 @@ main() {
     esac
 }
 
-main "$@"
+if ! (return 0 2>/dev/null); then
+    main "$@"
+fi

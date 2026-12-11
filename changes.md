@@ -1,5 +1,17 @@
 # Changes
 
+2026.12.11 - AppImageContain features, tests and CI
+
+* AppImageContain: shared folders and files with `share+=PATH[:rw]` (read-only unless `:rw`), `share-=PATH` and `share=`, or `-S` when making a container. They show up at the same path as outside, and a missing one is skipped with a warning
+* AppImageContain: per-container environment variables (`env+=KEY=VALUE`) and app arguments (`arg+=ARG`), applied on every launch and from menu entries
+* AppImageContain: `dbus=on` (or `-b`) gives a filtered session bus through xdg-dbus-proxy that only reaches org.freedesktop.ScreenSaver and org.freedesktop.Notifications, so games can keep the screen awake. The proxy stops when the app does
+* AppImageContain: the edit menu has list editors for shares, environment and arguments, and adding a container from the menu asks about D-Bus and one shared folder
+* AppImageContain: fixed `/` passing the folder-safety check. bash doesn't match `"${1%/}"/*` when the expansion is empty, so `/` was treated as a safe folder
+* tests/appimage_contain_test.sh: unit tests for the ELF reading, names, settings, the folder-safety check and the settings file, plus real sandbox runs of a fake AppImage that check what it can and can't see
+* GitHub Actions: a Checks workflow runs shellcheck on every script and runs the tests on pushes to main and pull requests. It builds and releases nothing
+
+Reasons for changes: using it on real games showed a disc image had to be copied into every container, Wayland and Electron settings had to be typed on every launch, and the screen could lock during controller-only play. The repo had no automated checks, and the first test run found the `/` bug.
+
 2026.12.11 - New command: AppImageContain
 
 * AppImageContain: runs AppImages in a bubblewrap sandbox that sees one folder of yours, which becomes the app's home
