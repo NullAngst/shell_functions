@@ -44,7 +44,7 @@ None of these change anything outside a temp directory. Run them with `bash`, si
 5. `for f in *.sh; do bash "$f" -h >/dev/null 2>&1 || printf '%s\n' "$f"; done` should only list scripts whose required tool you don't have installed (screen, ufw, rsync), plus `audio_convert_functions.sh`, which only answers to 2mp3, 2flac or 2ogg
 6. Make a temp dir with a zip inside a folder inside a tar.gz and run `bash unpack.sh -n` on it, then without `-n`. The zip should come out too.
 6.5. Make a temp dir with two subfolders that each hold an `ep1.mkv`, plus a file with no extension and a `.tar.gz`. Run `bash sort_by_type.sh -n` on it, then `bash sort_by_type.sh -r`. You should get `Video/mkv/ep1.mkv` and `Video/mkv/ep1_1.mkv`, the extensionless file in `Text/no_ext` (or `Other/no_ext` without `file`), the tarball in `Archives/tar.gz`, and the subfolders gone. A second run should report `moved 0 file(s)`.
-7. Make a short clip with `ffmpeg -f lavfi -i testsrc -f lavfi -i sine -t 3 -c:v libx264 -c:a flac clip.mkv`, then run `bash media_transcode.sh -d . -m 0 -H 0 --keep --max-ratio 0 -y` on its folder
+7. Make a short clip with `ffmpeg -f lavfi -i testsrc -f lavfi -i sine -t 3 -c:v libx264 -c:a flac clip.mkv`, then run `bash media_transcode.sh -i . --larger-than 0 --max-height 0 --give-up-at 0 -y` on its folder. Run it once more with an old flag, `bash media_transcode.sh -d . -m 0 -n -y`: it should warn that `-d` is now `--input-dir` and still do the dry run.
 7.5. For the HDR path, add a PQ clip to the same folder: `ffmpeg -f lavfi -i testsrc2=s=1920x1080:d=3 -vf format=yuv420p10le -c:v libx265 -x265-params colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc hdr.mkv`. Run step 7 again, once plain and once with `--tonemap-backend zscale`. The header should name the backend, the file should show an `HDR :` line, and `ffprobe -v error -show_streams hdr_shrunk.mkv | grep color_` should say bt709 for transfer, primaries and space. On a machine without a working GPU, libplacebo fails its start-up test and the run says so and falls back to zscale; that's expected.
 8. `sudo bash system_update.sh` on one machine, since package manager flags drift (see below)
 
@@ -66,6 +66,8 @@ Check these against current docs when something breaks, or once or twice a year 
 ## 5. Old-name migrations
 
 `pw_manager`, `media_transcode`, `ripcd` and `funcupdate` each move files from their old hyphenated names on first run. Once you're sure every machine has run the new versions (give it a few months), the `OLD_*` variables and the `migrate_dir` / `init_config_dir` / old-lib-dir cleanup code can go. Leave them in until then, since removing them strands anyone who updates late.
+
+`media_transcode` 12 also still takes its pre-12 flags and profile keys. Before dropping those, grep your crontabs, systemd units and `~/.config/media_transcode/*.conf` on every machine for the old names (`SCAN_DIR`, `MIN_SIZE_GB`, `MAX_OUTPUT_PCT`, `SCRATCH_DIR`, `WIP_DIR`, `HW_DECODE`, `HDR_MODE`, `AUDIO`, `--max-ratio`, `--wip` and so on, the README has the full table). When nothing turns up, delete `OLD_FLAGS`, `OLD_SHORT`, the old-key cases in `set_setting`, `fold_legacy_audio` and the `audio`/`audio-codec`/`set` cases in `parse_args`.
 
 ## 6. Updating
 
