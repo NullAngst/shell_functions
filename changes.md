@@ -7,7 +7,7 @@
 * It pulls the image at the start of each run, and falls back to the copy on disk if the pull fails. `--nice` is applied inside the container
 * It keeps its profiles in `~/.config/media_transcode_podman/` and copies media_transcode's profiles there on first run. It shares the library lock folder with media_transcode, so both can run on one library
 * `media_transcode_podman_README.md`: setup, every option explained, and how to make, copy, combine and schedule profiles, with examples
-* Both scripts: libplacebo builds that can't load Vulkan by themselves (the linuxserver image's is one) now get a Vulkan device from ffmpeg. With vaapi, the Vulkan device is derived from the VAAPI one, so frames go back to the encoder without a copy through the CPU. A start-up test checks the whole chain and falls back to zscale if any part fails
+* Both scripts: libplacebo builds that can't load Vulkan by themselves now get a Vulkan device from ffmpeg, when that works. With vaapi, the Vulkan device is derived from the VAAPI one, so frames go back to the encoder without a copy through the CPU. A start-up test checks the whole chain and falls back to zscale if any part fails, and the warning now gives both reasons. The linuxserver image still falls back for now: its libplacebo (7.360.1) is older than API 365, which its ffmpeg needs before it can share its device
 * Both scripts: `--tonemap-curve auto` on libplacebo now means bt.2390. libplacebo's own default put HDR reference white at about 66% of SDR white in testing, bt.2390 at about 85%
 * Both scripts: when GPU decode fails and the CPU retry works, the run prints ffmpeg's reason, writes it to the run log, and keeps the ffmpeg log as `..._gpu_decode_failed.log`. Before, the reason was thrown away
 
