@@ -1230,12 +1230,18 @@ tonemap_selftest() {
 }
 
 test_libplacebo() {
-    local vf="libplacebo=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p" ok=1
+    local vf="libplacebo=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p" ok=1 why
     LP_DEVICE=0
     have_filter libplacebo || { TM_REASON="this ffmpeg has no libplacebo filter"; return 1; }
     tonemap_selftest "$vf" && return 0
-    # Some builds can't load Vulkan on their own; hand them ffmpeg's device
-    tonemap_selftest "$vf" -init_hw_device vulkan=vk -filter_hw_device vk || return 1
+    why=$TM_REASON
+    # Some builds can't load Vulkan on their own; hand them ffmpeg's device.
+    # That needs libplacebo API 365 or newer with a recent ffmpeg, which sets
+    # queue flags older libplacebo refuses (silently, as "Invalid argument").
+    if ! tonemap_selftest "$vf" -init_hw_device vulkan=vk -filter_hw_device vk; then
+        TM_REASON="on its own: $why; with ffmpeg's Vulkan device: $TM_REASON"
+        return 1
+    fi
     if [ "$ENCODER" = vaapi ]; then
         # hevc_vaapi needs the frames back on the VAAPI device. hwupload can
         # find it when the Vulkan device was derived from the VAAPI one.
@@ -1667,6 +1673,24 @@ build_color_args() {
     return 0
 }
 
+# The colour space and range from COLOR_ARGS as a setparams filter, put at
+# the end of the chain. ffmpeg 7.1 and newer treat -colorspace and
+# -color_range as something the filter chain must deliver, and when the
+# frames are still on the GPU (scale_vaapi, scale_cuda, hwupload) it inserts
+# a converter that can't run there: "Impossible to convert between the
+# formats supported by the filter ...". setparams declares the values
+# without converting anything, which is all those flags ever meant here.
+color_tag_vf() {
+    local i opts=""
+    for (( i = 0; i < ${#COLOR_ARGS[@]} - 1; i++ )); do
+        case ${COLOR_ARGS[i]} in
+            -colorspace)  opts+="${opts:+:}colorspace=${COLOR_ARGS[i+1]}" ;;
+            -color_range) opts+="${opts:+:}range=${COLOR_ARGS[i+1]}" ;;
+        esac
+    done
+    [ -z "$opts" ] || printf ',setparams=%s' "$opts"
+}
+
 # ===========================================================================
 # Progress display (reads ffmpeg -progress output on stdin)
 # ===========================================================================
@@ -2040,6 +2064,7 @@ process_one() {
     for attempt in "${attempts[@]}"; do
         n_att=$(( n_att + 1 ))
         video_pipeline "$attempt" "$out_h"
+        VF+=$(color_tag_vf)
         if [ "$HDR_CONVERT" -ne 0 ]; then
             # A filter_complex output has no input stream behind it, so ffmpeg
             # can't copy the source's HDR / Dolby Vision stream metadata onto

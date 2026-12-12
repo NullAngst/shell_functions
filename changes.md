@@ -1,5 +1,13 @@
 # Changes
 
+2026.12.12 - Bug fixes
+
+* media_transcode, media_transcode_podman: GPU decode works again with ffmpeg 7.1 and newer. Those versions treat `-colorspace` and `-color_range` as something the filter chain must deliver. With frames still on the GPU after scale_vaapi or scale_cuda, ffmpeg inserted a converter that can't run there ("Impossible to convert between the formats supported by the filter 'Parsed_scale_vaapi_0' and the filter 'auto_scale_0'"), so every file fell back to CPU decode. The filter chain now ends with `setparams` carrying the same values, which declares them without converting
+* media_transcode, media_transcode_podman: when libplacebo fails its start-up test both ways, the warning gives both reasons (on its own, and with ffmpeg's Vulkan device)
+* media_transcode_podman_README.md: no longer claims the Vulkan device path makes libplacebo work in the linuxserver image. Its libplacebo (7.360.1) is older than API 365, which the image's ffmpeg needs before it can share its device, so HDR goes through zscale until the image updates libplacebo. Troubleshooting covers that and the GPU decode error
+
+Reasons for changes: the first run on real hardware showed every file falling back to CPU decode, and libplacebo failing in the image for a second reason the first fix didn't cover.
+
 2026.12.12 - Backend overhaul
 
 * New script `media_transcode_podman`: media_transcode with ffmpeg and ffprobe run from a podman image (`lscr.io/linuxserver/ffmpeg:latest` by default). For distros whose ffmpeg or Mesa leave out HEVC, like openSUSE, so AMD and Intel GPU encoding works without third-party repos or compiling
