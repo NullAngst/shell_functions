@@ -94,11 +94,19 @@ STATE_DIR=""; LOCK_DIR=""; NOGAIN_LIST=""; HDR_LOG=""
 MIN_BYTES=0
 HAVE_FLOCK=0
 NICE_PREFIX=()
+# How ffmpeg and ffprobe are run. ENCODE_FFMPEG has the nice level applied,
+# for the encodes. (media_transcode_podman fills these with podman calls.)
+FFMPEG=(ffmpeg); FFPROBE=(ffprobe); ENCODE_FFMPEG=()
 VIDEO_ENC=(); ATTEMPTS=(); SW_FMT=""; HW_FMT=""
 FF_ENCODERS=""; FF_FILTERS=""
 # Tone mapping, resolved once per run
 TM_BACKEND=""; TM_REASON=""; TM_CURVE=""; TM_STRIP=""
 ENC_HDR_ARGS=()
+# 1 when libplacebo can't load Vulkan by itself and needs ffmpeg to create
+# the device (-init_hw_device vulkan). The linuxserver image's build is one.
+LP_DEVICE=0
+# How the tone mapping self-test ends: discard frames, or encode them
+TM_TEST_OUT=(-f null -)
 declare -A CLI_SET=()
 declare -A P=()
 FILES=(); SIZES=()
@@ -311,9 +319,9 @@ HDR sources (HDR10, HDR10+, HLG, Dolby Vision, BT.2020)
                               zscale:     CPU, no GPU needed
                               Default $TONEMAP_BACKEND
       --tonemap-curve C       auto, hable, mobius, reinhard, bt.2390 or spline. bt.2390 and
-                              spline need libplacebo. auto = libplacebo's own default, or mobius
-                              on zscale. hable keeps more highlight detail but comes out darker:
-                              white lands around 75% of SDR white. Default $TONEMAP_CURVE
+                              spline need libplacebo. auto = bt.2390 on libplacebo, mobius on
+                              zscale, the two that keep whites brightest. libplacebo's own
+                              default and hable come out darker. Default $TONEMAP_CURVE
 
 Where files go
   -o, --output-dir DIR        Write new files here, subfolders mirrored. Default: next to the
@@ -600,12 +608,19 @@ resolve_config() {
 # ===========================================================================
 # Capability detection
 # ===========================================================================
+build_ff_cmds() {
+    FFMPEG=(ffmpeg); FFPROBE=(ffprobe)
+    ENCODE_FFMPEG=("${NICE_PREFIX[@]}" ffmpeg)
+}
+
 detect_ffmpeg() {
     command -v ffmpeg  >/dev/null 2>&1 || die "ffmpeg not found in PATH."
     command -v ffprobe >/dev/null 2>&1 || die "ffprobe not found in PATH."
-    FF_ENCODERS=$(LC_ALL=C ffmpeg -hide_banner -encoders 2>/dev/null)
-    FF_FILTERS=$(LC_ALL=C ffmpeg -hide_banner -filters 2>/dev/null)
+    build_ff_cmds
+    FF_ENCODERS=$(LC_ALL=C "${FFMPEG[@]}" -hide_banner -encoders 2>/dev/null) || true
+    FF_FILTERS=$(LC_ALL=C "${FFMPEG[@]}" -hide_banner -filters 2>/dev/null) || true
     if command -v flock >/dev/null 2>&1; then HAVE_FLOCK=1; fi
+    return 0
 }
 
 have_encoder() { awk -v n="$1" '$2 == n { f = 1 } END { exit !f }' <<< "$FF_ENCODERS"; }
@@ -977,7 +992,7 @@ edit_hdr() {
         curves="auto hable mobius reinhard"
         case $TONEMAP_CURVE in bt.2390|spline) TONEMAP_CURVE=auto ;; esac
     fi
-    printf '%s\n' "    auto: libplacebo's own default, or mobius on zscale. mobius: whites stay close to full brightness."
+    printf '%s\n' "    auto: bt.2390 on libplacebo, mobius on zscale. Both keep whites close to full brightness."
     printf '%s\n' "    hable: more highlight detail, but darker overall. reinhard: in between."
     # Unquoted on purpose: one choice per word
     # shellcheck disable=SC2086
@@ -1102,12 +1117,14 @@ build_encoder_settings() {
 # Runs a one-frame PQ test clip through a filter. Catches a libplacebo that
 # is compiled in but can't get a Vulkan device, which only shows at run time.
 # Sets TM_REASON to ffmpeg's last error line on failure.
+# Arguments after the filter go before -i, for hardware devices
 tonemap_selftest() {
     local vf=$1 out tmo=()
+    shift
     command -v timeout >/dev/null 2>&1 && tmo=(timeout 30)
-    if out=$(LC_ALL=C "${tmo[@]}" ffmpeg -hide_banner -nostdin -v error \
+    if out=$(LC_ALL=C "${tmo[@]}" "${FFMPEG[@]}" -hide_banner -nostdin -v error "$@" \
             -f lavfi -i "color=c=gray:s=64x64:d=0.1,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv" \
-            -vf "$vf" -frames:v 1 -f null - 2>&1); then
+            -vf "$vf" -frames:v 1 "${TM_TEST_OUT[@]}" 2>&1); then
         return 0
     fi
     # The first line naming the filter or Vulkan says the most; ffmpeg's
@@ -1122,8 +1139,26 @@ tonemap_selftest() {
 }
 
 test_libplacebo() {
+    local vf="libplacebo=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p" ok=1
+    LP_DEVICE=0
     have_filter libplacebo || { TM_REASON="this ffmpeg has no libplacebo filter"; return 1; }
-    tonemap_selftest "libplacebo=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p"
+    tonemap_selftest "$vf" && return 0
+    # Some builds can't load Vulkan on their own; hand them ffmpeg's device
+    tonemap_selftest "$vf" -init_hw_device vulkan=vk -filter_hw_device vk || return 1
+    if [ "$ENCODER" = vaapi ]; then
+        # hevc_vaapi needs the frames back on the VAAPI device. hwupload can
+        # find it when the Vulkan device was derived from the VAAPI one.
+        TM_TEST_OUT=(-c:v hevc_vaapi -f null -)
+        tonemap_selftest "$vf,format=nv12,hwupload=derive_device=vaapi" \
+            -init_hw_device "vaapi=va:$VAAPI_DEVICE" -init_hw_device vulkan=vk@va -filter_hw_device vk || ok=0
+        TM_TEST_OUT=(-f null -)
+        if [ "$ok" -eq 0 ]; then
+            TM_REASON="it runs, but can't pass frames to hevc_vaapi: $TM_REASON"
+            return 1
+        fi
+    fi
+    LP_DEVICE=1
+    return 0
 }
 
 test_zscale() {
@@ -1162,6 +1197,9 @@ resolve_tonemap() {
     esac
 
     TM_CURVE=$TONEMAP_CURVE
+    # libplacebo's own default curve put HDR reference white (203 nits) at
+    # about 66% of SDR white in testing; bt.2390 puts it at about 85%
+    if [ "$TM_BACKEND" = libplacebo ] && [ "$TM_CURVE" = auto ]; then TM_CURVE=bt.2390; fi
     if [ "$TM_BACKEND" = zscale ]; then
         case $TM_CURVE in
             # hable puts HDR reference white (203 nits) at about 75% of SDR
@@ -1175,13 +1213,13 @@ resolve_tonemap() {
     # into an SDR stream. Only names this ffmpeg's sidedata filter knows are
     # used, since an unknown name stops the whole filter graph.
     if have_filter sidedata; then
-        mapfile -t names < <(LC_ALL=C ffmpeg -hide_banner -h filter=sidedata 2>/dev/null \
+        mapfile -t names < <(LC_ALL=C "${FFMPEG[@]}" -hide_banner -h filter=sidedata 2>/dev/null \
             | awk '$1 ~ /^(MASTERING_DISPLAY_METADATA|CONTENT_LIGHT_LEVEL|DYNAMIC_HDR_PLUS|DYNAMIC_HDR_VIVID|DOVI_RPU_BUFFER|DOVI_METADATA)$/ { print $1 }' \
             | sort -u)
         for t in "${names[@]}"; do TM_STRIP+=",sidedata=mode=delete:type=$t"; done
     fi
     # Newer ffmpeg can write a Dolby Vision RPU from libx265; never for SDR output
-    if LC_ALL=C ffmpeg -hide_banner -h "encoder=$(enc_name)" 2>/dev/null | awk '$1 == "-dolbyvision" { f = 1 } END { exit !f }'; then
+    if LC_ALL=C "${FFMPEG[@]}" -hide_banner -h "encoder=$(enc_name)" 2>/dev/null | awk '$1 == "-dolbyvision" { f = 1 } END { exit !f }'; then
         ENC_HDR_ARGS=(-dolbyvision:v 0)
     fi
     return 0
@@ -1263,11 +1301,30 @@ tonemap_desc() {
 # GPU attempt decodes on the GPU and lets ffmpeg download the frames, since
 # the GPU scalers can't tone map (libplacebo still runs on the GPU).
 PRE_INPUT=(); VF=""
+# libplacebo with a Vulkan device from ffmpeg. For vaapi the Vulkan device is
+# derived from the VAAPI one, so hwupload can hand frames back to the encoder.
+video_pipeline_lp_device() {
+    local vk=(-init_hw_device vulkan=vk -filter_hw_device vk)
+    local va=(-init_hw_device "vaapi=va:$VAAPI_DEVICE" -init_hw_device vulkan=vk@va -filter_hw_device vk)
+    VF=$TM_VF
+    case $1:$ENCODER in
+        cpu:*)        PRE_INPUT=("${vk[@]}") ;;
+        gpu:nvidia)   PRE_INPUT=(-hwaccel cuda "${vk[@]}") ;;
+        sw:nvidia)    PRE_INPUT=("${vk[@]}") ;;
+        gpu:vaapi)    PRE_INPUT=("${va[@]}" -hwaccel vaapi -hwaccel_device va); VF="$TM_VF,hwupload=derive_device=vaapi" ;;
+        sw:vaapi)     PRE_INPUT=("${va[@]}"); VF="$TM_VF,hwupload=derive_device=vaapi" ;;
+    esac
+}
+
 video_pipeline() {
     local mode=$1 h=$2 sc=""
     PRE_INPUT=()
     if [ "$HDR_CONVERT" -ne 0 ]; then
         build_tonemap_vf "$h"
+        if [ "$TM_BACKEND" = libplacebo ] && [ "$LP_DEVICE" -ne 0 ]; then
+            video_pipeline_lp_device "$mode"
+            return 0
+        fi
         case $mode in
             cpu) VF=$TM_VF ;;
             gpu)
@@ -1312,6 +1369,18 @@ video_pipeline() {
     esac
 }
 
+# The most telling error line of the latest attempt in an ffmpeg log: the
+# first specific one, skipping ffmpeg's generic closing lines
+attempt_error() {
+    awk '
+        /^### attempt/ { first = ""; last = ""; next }
+        /^###/ { next }
+        { sub(/^\[[^]]* @ [^]]*\] */, "") }
+        /Conversion failed|Nothing was written|Error while filtering|Error while processing|Terminating thread/ { next }
+        /[Ee]rror|[Ff]ailed|[Ii]nvalid|[Ii]mpossible|not supported|No such/ { if (first == "") first = $0; last = $0 }
+        END { print (first != "" ? first : last) }' "$1" 2>/dev/null
+}
+
 attempt_label() {
     case $1 in
         cpu) printf '%s\n' "libx265 on CPU" ;;
@@ -1330,7 +1399,7 @@ probe_file() {
     PR_SI=""; PR_VIDX=""; PR_VCODEC=""; PR_W=""; PR_H=""; PR_PIXFMT=""
     PR_TRC=""; PR_PRIM=""; PR_SPACE=""; PR_RANGE=""; PR_HDR=""; PR_MARKER=""; PR_DUR_US=0
     PR_KIND=""
-    out=$(ffprobe -v error -analyzeduration 100M -probesize 100M \
+    out=$("${FFPROBE[@]}" -v error -analyzeduration 100M -probesize 100M \
           -show_streams -show_format -of flat -i "$f" 2>/dev/null) || return 1
     [ -n "$out" ] || return 1
     while IFS= read -r line; do
@@ -1671,7 +1740,7 @@ log_hdr() {
 
 verify_output() {
     local f=$1 want=$2 out got diff tol
-    out=$(ffprobe -v error -show_entries format=duration:stream=codec_type -of flat -i "$f" 2>/dev/null) \
+    out=$("${FFPROBE[@]}" -v error -show_entries format=duration:stream=codec_type -of flat -i "$f" 2>/dev/null) \
         || { VERIFY_MSG="output cannot be read by ffprobe"; return 1; }
     grep -q 'codec_type="video"' <<< "$out" || { VERIFY_MSG="output has no video stream"; return 1; }
     if [ "$want" -gt 0 ]; then
@@ -1693,9 +1762,9 @@ verify_output() {
 # SDR pixels as HDR. Checked here so a bad output never replaces a source.
 verify_sdr() {
     local f=$1 out trc
-    out=$(ffprobe -v error -select_streams v:0 -show_streams -of flat -i "$f" 2>/dev/null) \
+    out=$("${FFPROBE[@]}" -v error -select_streams v:0 -show_streams -of flat -i "$f" 2>/dev/null) \
         || { VERIFY_MSG="output cannot be read by ffprobe"; return 1; }
-    out+=$'\n'$(ffprobe -v error -select_streams v:0 -read_intervals '%+#1' -show_frames -of flat -i "$f" 2>/dev/null || true)
+    out+=$'\n'$("${FFPROBE[@]}" -v error -select_streams v:0 -read_intervals '%+#1' -show_frames -of flat -i "$f" 2>/dev/null || true)
     trc=$(sed -n 's/^streams\.stream\.0\.color_transfer="\(.*\)"$/\1/p' <<< "$out")
     if [ "$trc" != bt709 ]; then
         VERIFY_MSG="converted output is tagged transfer '${trc:-none}', not bt709"; return 1
@@ -1876,7 +1945,7 @@ process_one() {
     CUR_PARTS=("$encode_path")
     [ "$encode_path" != "$stage_path" ] && CUR_PARTS+=("$stage_path")
 
-    local attempt rc=1 t0=$SECONDS cmd=() n_att=0 vid_args=() enc_extra=()
+    local attempt rc=1 t0=$SECONDS cmd=() n_att=0 vid_args=() enc_extra=() gpu_why=""
     for attempt in "${attempts[@]}"; do
         n_att=$(( n_att + 1 ))
         video_pipeline "$attempt" "$out_h"
@@ -1890,7 +1959,7 @@ process_one() {
             vid_args=(-map "0:$PR_VIDX" -vf "$VF")
             enc_extra=()
         fi
-        cmd=( "${NICE_PREFIX[@]}" ffmpeg -hide_banner -nostdin -y
+        cmd=( "${ENCODE_FFMPEG[@]}" -hide_banner -nostdin -y
               -analyzeduration 100M -probesize 100M
               "${PRE_INPUT[@]}"
               -i "$input"
@@ -1904,7 +1973,6 @@ process_one() {
               "${fs_args[@]}"
               -progress pipe:1 -nostats
               -f matroska "$encode_path" )
-        [ "$n_att" -gt 1 ] && info "  GPU decode failed; retrying with CPU decode."
         info "  Encoding with $(attempt_label "$attempt")"
         { printf '### attempt %d (%s)\n### ' "$n_att" "$attempt"; printf '%q ' "${cmd[@]}"; printf '\n'; } >> "$ff_log"
         # rc is ffmpeg's own exit status, not the progress reader's
@@ -1922,6 +1990,12 @@ process_one() {
         fi
         [ "$rc" -eq 0 ] && break
         rm -f -- "$encode_path"
+        if [ "$n_att" -lt "${#attempts[@]}" ]; then
+            gpu_why=$(attempt_error "$ff_log")
+            info "  GPU decode failed: ${gpu_why:-ffmpeg gave no reason}"
+            info "  Retrying with CPU decode."
+            log "gpu decode failed on $rel: ${gpu_why:-no reason given}"
+        fi
     done
     local elapsed=$(( SECONDS - t0 ))
 
@@ -1991,7 +2065,12 @@ process_one() {
         fi
     fi
 
-    rm -f -- "$ff_log"
+    # Keep the log when the GPU decode failed, so the reason can be looked up
+    if [ "$n_att" -gt 1 ]; then
+        mv -f -- "$ff_log" "${ff_log%.log}_gpu_decode_failed.log" 2>/dev/null || true
+    else
+        rm -f -- "$ff_log"
+    fi
     BYTES_IN=$(( BYTES_IN + size )); BYTES_OUT=$(( BYTES_OUT + out_size ))
     local pct=$(( size > 0 ? out_size * 100 / size : 0 ))
     [ "$HDR_CONVERT" -ne 0 ] && CNT_TM=$(( CNT_TM + 1 ))
@@ -2024,6 +2103,7 @@ prepare_run() {
         NICE_PREFIX=(nice -n "$NICE")
         command -v ionice >/dev/null 2>&1 && NICE_PREFIX+=(ionice -c2 -n7)
     fi
+    build_ff_cmds
 
     build_encoder_settings
     resolve_tonemap
@@ -2193,7 +2273,7 @@ on_usr1() {
 # ===========================================================================
 main() {
     local missing=() cmd
-    for cmd in ffmpeg ffprobe awk sed grep find sort cut df wc tail md5sum date mkdir mv rm; do
+    for cmd in awk sed grep find sort cut df wc tail md5sum date mkdir mv rm; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     [ "${#missing[@]}" -eq 0 ] || die "missing required commands: ${missing[*]}"

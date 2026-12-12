@@ -40,7 +40,7 @@ None of these change anything outside a temp directory. Run them with `bash`, si
 1. `bash decode.sh 'SGVsbG8='` should print `Hello` on the first line
 2. `bash ffile.sh /bin/sh | head -20` should show the IDENTITY and STAT sections
 3. `bash funchelp.sh` should list every `.sh` file in the repo. If you added or renamed a script, update it there and in the README too.
-4. `bash media_transcode.sh --help` should print usage, and `bash media_transcode.sh --bogus` should fail with "Unknown option"
+4. `bash media_transcode.sh --help` should print usage, and `bash media_transcode.sh --bogus` should fail with "Unknown option". Same for `media_transcode_podman.sh`.
 5. `for f in *.sh; do bash "$f" -h >/dev/null 2>&1 || printf '%s\n' "$f"; done` should only list scripts whose required tool you don't have installed (screen, ufw, rsync), plus `audio_convert_functions.sh`, which only answers to 2mp3, 2flac or 2ogg
 6. Make a temp dir with a zip inside a folder inside a tar.gz and run `bash unpack.sh -n` on it, then without `-n`. The zip should come out too.
 6.5. Make a temp dir with two subfolders that each hold an `ep1.mkv`, plus a file with no extension and a `.tar.gz`. Run `bash sort_by_type.sh -n` on it, then `bash sort_by_type.sh -r`. You should get `Video/mkv/ep1.mkv` and `Video/mkv/ep1_1.mkv`, the extensionless file in `Text/no_ext` (or `Other/no_ext` without `file`), the tarball in `Archives/tar.gz`, and the subfolders gone. A second run should report `moved 0 file(s)`.
@@ -54,6 +54,8 @@ None of these change anything outside a temp directory. Run them with `bash`, si
 
 For `pw_manager`, make a throwaway vault in a temp directory, add an entry, save, reopen it, export to CSV and import that CSV into a second vault. That covers every gpg and tar path in it.
 
+7.6. On a machine with podman and an AMD or Intel GPU, run step 5 of the setup in `media_transcode_podman_README.md` (it should print `VAAPI_OK`), then `bash media_transcode_podman.sh -i . --larger-than 0 --encoder vaapi --give-up-at 0 -y` on the step 7 folder. The header should say `ffmpeg : from podman image ...`.
+
 ## 4. Things that change upstream
 
 Check these against current docs when something breaks, or once or twice a year anyway.
@@ -66,6 +68,8 @@ Check these against current docs when something breaks, or once or twice a year 
 - bubblewrap and AppImage (`AppImageContain`): it needs bwrap 0.5 or newer for `--clearenv` and `--perms`; check `bwrap --help` if an option ever gets renamed. The AppImage runtime still puts the squashfs image right after the ELF section headers, and the script finds it the same way the runtime does. If a new runtime changes that, or more AppImages switch to DwarFS, unpacking falls back to the sandboxed `--appimage-extract` and says so. `unsquashfs -o` (offset) has been there since squashfs-tools 4.4. Socket names it looks for: `$WAYLAND_DISPLAY`, `/tmp/.X11-unix`, `$XDG_RUNTIME_DIR/pipewire-0` and `$XDG_RUNTIME_DIR/pulse/native`. If games lose sound or picture after a desktop update, check those first. If `/etc/resolv.conf` stops being a symlink or points somewhere new, DNS inside breaks while the network itself works.
 - xdg-dbus-proxy (`AppImageContain` with `dbus=on`): it relies on `--filter`, `--talk=NAME` and `--fd=FD` (the proxy writes one byte when ready and exits when that pipe closes), and on bwrap's `--sync-fd`. The services it lets through are `DBUS_TALK` at the top of the script: `org.freedesktop.ScreenSaver` and `org.freedesktop.Notifications`. If KDE or GNOME moves screen-awake requests to another name, games will start dimming again, and that list is the place to fix it.
 - GitHub Actions (`.github/workflows/checks.yml`): the runner's Ubuntu blocks bwrap's user namespaces through AppArmor, and the workflow lifts that with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`. If a newer runner image renames that setting, the sandbox tests fail with a uid map error. It uses `actions/checkout@v5`; bump the major version when GitHub deprecates it.
+- The linuxserver ffmpeg image (`media_transcode_podman`): check the [Dockerfile](https://github.com/linuxserver/docker-ffmpeg/blob/master/Dockerfile) still builds Mesa with `-Dvideo-codecs=all`, and that ffmpeg and ffprobe are still at `/usr/local/bin`. The script calls those paths directly and skips the image's entrypoint, since that entrypoint prints to stdout (breaking progress and ffprobe parsing) and switches users by file owner, which goes wrong under rootless podman. Each run pulls the image, and old layers pile up, so `podman image prune -f` now and then.
+
 - GnuPG (`pw_manager`, `file_encrypt`, `folder_encrypt`): the `--s2k-*` options and `--pinentry-mode loopback`. If gpg ever changes its defaults, existing vaults still open, since gpg reads the parameters from the file itself.
 - kitty themes: the prompt palettes in `zshrc` and `bashrc` are copied from [NullAngst/kitty-themes](https://github.com/NullAngst/kitty-themes). If a theme there changes color or a new one shows up, update the `_prompt_palette` lines in both files (accent = cursor, white = foreground, black = background, red/green/blue = color1/color2/color4, gray = color8), the theme list in `use_my_zsh.sh`, and the README.
 - The raw GitHub URL in `use_my_zsh.sh` (`ZSHRC_URL`) and the clone URL in `funcupdate.sh` (`REPO_URL`) assume the repo stays at NullAngst/shell_functions with `main` as the default branch.
@@ -74,13 +78,15 @@ Check these against current docs when something breaks, or once or twice a year 
 
 `pw_manager`, `media_transcode`, `ripcd` and `funcupdate` each move files from their old hyphenated names on first run. Once you're sure every machine has run the new versions (give it a few months), the `OLD_*` variables and the `migrate_dir` / `init_config_dir` / old-lib-dir cleanup code can go. Leave them in until then, since removing them strands anyone who updates late.
 
+`media_transcode.sh` and `media_transcode_podman.sh` are the same script apart from where ffmpeg comes from, so a fix to one belongs in the other. `diff media_transcode.sh media_transcode_podman.sh` should only show: the header comment, `FFMPEG_CONTAINER`, the config and log folder names, `adopt_base_profiles` in place of the config/log `migrate_dir` calls, the help intro and `--ffmpeg-container` text, `container_mounts`, `build_ff_cmds`, `prepare_container`, `detect_ffmpeg`, the container checks in `validate_settings`, the menu's title, Advanced line and image prompt, and the header's `ffmpeg :` line. Anything else showing up there is drift; copy the change across.
+
 `media_transcode` 12 also still takes its pre-12 flags and profile keys. Before dropping those, grep your crontabs, systemd units and `~/.config/media_transcode/*.conf` on every machine for the old names (`SCAN_DIR`, `MIN_SIZE_GB`, `MAX_OUTPUT_PCT`, `SCRATCH_DIR`, `WIP_DIR`, `HW_DECODE`, `HDR_MODE`, `AUDIO`, `--max-ratio`, `--wip` and so on, the README has the full table). When nothing turns up, delete `OLD_FLAGS`, `OLD_SHORT`, the old-key cases in `set_setting`, `fold_legacy_audio` and the `audio`/`audio-codec`/`set` cases in `parse_args`.
 
 ## 6. Updating
 
 1. Make the change on a branch.
 2. Repeat steps 1 through 3 above.
-3. Bump the version where a script has one (`VERSION` in `media_transcode.sh`, `SCRIPT_REVISION` in `ripcd.sh`). A release bumps the minor number, no patch numbers.
+3. Bump the version where a script has one (`VERSION` in `media_transcode.sh` and `media_transcode_podman.sh`, which move together, `SCRIPT_REVISION` in `ripcd.sh`). A release bumps the minor number, no patch numbers.
 4. Add an entry at the top of `changes.md` in the usual format.
 5. Push, then `sudo funcupdate` (or `funcupdate -u`) on the machines that use it.
 
