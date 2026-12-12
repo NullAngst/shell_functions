@@ -1,5 +1,17 @@
 # Changes
 
+2026.12.12 - Backend overhaul
+
+* New script `media_transcode_podman`: media_transcode with ffmpeg and ffprobe run from a podman image (`lscr.io/linuxserver/ffmpeg:latest` by default). For distros whose ffmpeg or Mesa leave out HEVC, like openSUSE, so AMD and Intel GPU encoding works without third-party repos or compiling
+* Each call in it is a throwaway `podman run --rm` with no network, `/dev/dri` passed in with the user's groups, and only the input, output, archive, temp and in-progress folders mounted at the same paths. The image's entrypoint is skipped, since it prints to stdout and switches users by file owner
+* It pulls the image at the start of each run, and falls back to the copy on disk if the pull fails. `--nice` is applied inside the container
+* It keeps its profiles in `~/.config/media_transcode_podman/` and copies media_transcode's profiles there on first run. It shares the library lock folder with media_transcode, so both can run on one library
+* `media_transcode_podman_README.md`: setup, every option explained, and how to make, copy, combine and schedule profiles, with examples
+* Both scripts: libplacebo builds that can't load Vulkan by themselves (the linuxserver image's is one) now get a Vulkan device from ffmpeg. With vaapi, the Vulkan device is derived from the VAAPI one, so frames go back to the encoder without a copy through the CPU. A start-up test checks the whole chain and falls back to zscale if any part fails
+* Both scripts: `--tonemap-curve auto` on libplacebo now means bt.2390. libplacebo's own default put HDR reference white at about 66% of SDR white in testing, bt.2390 at about 85%
+* Both scripts: when GPU decode fails and the CPU retry works, the run prints ffmpeg's reason, writes it to the run log, and keeps the ffmpeg log as `..._gpu_decode_failed.log`. Before, the reason was thrown away
+
+Reasons for changes: on openSUSE, AMD GPU encoding needed an ffmpeg and Mesa from somewhere else, and a podman image is the one source that needs no third-party repo, compiling or distrobox. Keeping it as its own script leaves media_transcode free of podman. A test run in the container showed libplacebo failing to load Vulkan, which would have sent every UHD HDR file through slow CPU tone mapping, and GPU decode failing with no way to see why.
 2026.12.11 - AppImageContain features, tests and CI
 
 * AppImageContain: shared folders and files with `share+=PATH[:rw]` (read-only unless `:rw`), `share-=PATH` and `share=`, or `-S` when making a container. They show up at the same path as outside, and a missing one is skipped with a warning
