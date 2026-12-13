@@ -160,6 +160,14 @@ This covers HDR10, HDR10+, HLG, Dolby Vision and BT.2020 SDR.
   Load a profile by name from `~/.config/media_transcode_podman/`, or any `.conf` file by path. `default.conf` loads by itself when no `--profile` is given.
 - `--save-profile NAME`
   Save the settings from this command line, after any profile it loaded, as profile NAME. Then carry on.
+- `--list-profiles`
+  List saved profiles and the folder each one scans.
+- `--show-profile NAME`
+  Print every setting in a profile as a flag, with `*` where it differs from the default.
+- `--edit-profile NAME`
+  Change a saved profile. With setting flags it changes those and saves. With none it opens the settings screen on the profile, and Enter saves. `-n` shows the changes without saving. Nothing gets encoded either way. See [Change one](#change-one).
+- `--delete-profile NAME`
+  Delete a profile. Asks first, unless `--yes` is given.
 - `-n`, `--dry-run`
   List what would be done and change nothing.
 - `-y`, `--yes`
@@ -205,7 +213,40 @@ Every setting gets written, defaults included, so the file always says exactly w
 
 ### Make one in the settings screen
 
-`media_transcode_podman` opens the screen. Change items by number, press `s`, and type a name. `media_transcode_podman -p movies` opens the screen with `movies` loaded, which is the easy way to edit one.
+`media_transcode_podman` opens the screen. Change items by number, press `s`, and type a name.
+
+### See what's saved
+
+```
+media_transcode_podman --list-profiles
+media_transcode_podman --show-profile movies
+```
+
+`--list-profiles` prints each profile and the folder it scans. `--show-profile` prints every setting in that profile as the flag you'd type, with `*` next to the ones that differ from the built-in default.
+
+### Change one
+
+From the command line, give the settings to change. It shows what changed, saves, and exits without running anything:
+
+```
+media_transcode_podman --edit-profile movies --quality 22 --skip-codecs hevc,av1
+```
+
+```
+  --skip-codecs          (empty) -> hevc,av1
+  --quality              20 -> 22
+Saved profile 'movies'.
+```
+
+Add `-n` to see the changes without saving them. Clearing a setting works with an empty value: `--edit-profile movies --temp-dir ""`.
+
+In the settings screen, give just the name:
+
+```
+media_transcode_podman --edit-profile movies
+```
+
+The screen opens on that profile, with `editing profile: movies` at the top. Change items by number, then press Enter to save back to `movies`. Nothing gets encoded. `q` quits without saving, and asks first if you changed something. If a setting would stop a run, for example a folder on a drive that isn't mounted right now, it's listed and you can save anyway.
 
 ### Base a new profile on an existing one
 
@@ -301,12 +342,17 @@ Two things cron needs that a terminal doesn't:
 - **The full path.** Cron's PATH is short, so use what `command -v media_transcode_podman` prints. That's `/usr/local/bin/...` for a system install, `~/.local/bin/...` for `funcupdate -u`.
 - **Lingering.** Rootless podman needs a user session, which cron doesn't have while you're logged out. Run `loginctl enable-linger "$USER"` once to fix that.
 
-List, rename or delete profiles with plain file commands:
+Delete one. It asks first, unless you add `--yes`:
 
 ```
-ls ~/.config/media_transcode_podman/
-mv ~/.config/media_transcode_podman/tv.conf ~/.config/media_transcode_podman/shows.conf
-rm ~/.config/media_transcode_podman/uhd_keep_hdr.conf
+media_transcode_podman --delete-profile uhd_keep_hdr
+```
+
+Rename one by copying it under the new name, then deleting the old one:
+
+```
+media_transcode_podman -p tv --save-profile shows --dry-run --yes
+media_transcode_podman --delete-profile tv
 ```
 
 Make one the default by saving it as `default`. A plain `media_transcode_podman` then opens with it loaded:

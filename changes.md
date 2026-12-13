@@ -1,5 +1,17 @@
 # Changes
 
+2026.12.13 - New features
+
+* media_transcode, media_transcode_podman 13: profiles can be listed, shown, edited and deleted from the script
+* `--list-profiles` prints each profile and the folder it scans
+* `--show-profile NAME` prints every setting in a profile as a flag, with `*` where it differs from the default
+* `--edit-profile NAME --quality 22 ...` changes those settings in the profile, prints what changed, and saves. `-n` shows the changes without saving
+* `--edit-profile NAME` on its own opens the settings screen on that profile. Enter saves back to it without starting a run, and `q` asks before throwing away changes. Settings that would stop a run are listed, and saving anyway is allowed
+* `--delete-profile NAME` deletes a profile, asking first unless `--yes` is given
+* media_transcode_podman_README.md: how to see, change, rename and delete profiles
+
+Reasons for changes: changing one setting in a profile meant reloading it, saving it again under the same name with a dry run, or editing the .conf file by hand. None of that was obvious, and none of it showed what had changed.
+
 2026.12.12 - Bug fixes
 
 * media_transcode, media_transcode_podman: GPU decode works again with ffmpeg 7.1 and newer. Those versions treat `-colorspace` and `-color_range` as something the filter chain must deliver. With frames still on the GPU after scale_vaapi or scale_cuda, ffmpeg inserted a converter that can't run there ("Impossible to convert between the formats supported by the filter 'Parsed_scale_vaapi_0' and the filter 'auto_scale_0'"), so every file fell back to CPU decode. The filter chain now ends with `setparams` carrying the same values, which declares them without converting

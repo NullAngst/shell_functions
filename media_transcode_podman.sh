@@ -25,7 +25,7 @@
 
 set -euo pipefail
 
-readonly VERSION="12"
+readonly VERSION="13"
 readonly PROG=${0##*/}
 
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
@@ -87,6 +87,9 @@ PROFILE_NAME="default"
 EXPLICIT_PROFILE=0
 CONFIG_FILE=""
 SAVE_PROFILE=""
+# --list-profiles / --show-profile / --edit-profile / --delete-profile
+PROFILE_ACTION=""; PROFILE_TARGET=""; PROFILE_FLAG=""
+EDIT_MODE=0
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/media_transcode_podman"
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/media_transcode_podman"
 RUN_LOG="$LOG_DIR/transcode.log"
@@ -369,6 +372,14 @@ Profiles
                               --profile is given.
       --save-profile NAME     Save the settings from this command line as profile NAME
                               and carry on
+      --list-profiles         List saved profiles and the folder each one scans
+      --show-profile NAME     Print every setting in profile NAME as a flag, with * where
+                              it differs from the built-in default
+      --edit-profile NAME     Change a saved profile. With setting flags it changes those,
+                              saves and exits: --edit-profile movies --quality 22. With none
+                              it opens the settings screen on that profile, and Enter saves.
+                              Add -n to see what would change without saving.
+      --delete-profile NAME   Delete profile NAME. Asks first, unless --yes is given.
 
 Running
   -n, --dry-run               Show what would happen, change nothing
@@ -487,8 +498,8 @@ valid_profile_name() { [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != .* ]]; }
 # ===========================================================================
 # Every setting key is a long option that takes a value (MAX_HEIGHT is
 # --max-height). These are the others.
-RUN_WITH_VALUE=" limit profile save-profile set audio audio-codec "
-RUN_FLAGS=" dry-run yes help version "
+RUN_WITH_VALUE=" limit profile save-profile show-profile edit-profile delete-profile set audio audio-codec "
+RUN_FLAGS=" dry-run yes help version list-profiles "
 
 # Flags from before version 12. They still work, with a warning naming the
 # new one. "flag=value" means the old flag took no value of its own.
@@ -573,6 +584,13 @@ parse_args() {
             save-profile)
                 SAVE_PROFILE=${val%.conf}
                 valid_profile_name "$SAVE_PROFILE" || die "Invalid profile name: $val" ;;
+            list-profiles|show-profile|edit-profile|delete-profile)
+                [ -z "$PROFILE_ACTION" ] || die "Use one of --list-profiles, --show-profile, --edit-profile or --delete-profile at a time."
+                PROFILE_ACTION=${name%-profile*}; PROFILE_FLAG=$name
+                if [ "$name" != list-profiles ]; then
+                    PROFILE_TARGET=${val%.conf}
+                    valid_profile_name "$PROFILE_TARGET" || die "Invalid profile name: $val"
+                fi ;;
             dry-run)  DRY_RUN=1 ;;
             yes)      ASSUME_YES=1 ;;
             help)     usage; exit 0 ;;
@@ -591,6 +609,15 @@ parse_args() {
     done
     shift $(( OPTIND - 1 ))
     [ "$#" -eq 0 ] || die "Unexpected argument: $1 (see --help)"
+    case $PROFILE_ACTION in
+        "") ;;
+        edit)
+            [ "$EXPLICIT_PROFILE" -eq 0 ] || die "--edit-profile loads the profile itself; leave out --profile."
+            [ -z "$SAVE_PROFILE" ] || die "--edit-profile saves to the same profile. To copy one under a new name: --profile OLD --save-profile NEW" ;;
+        *)
+            [ "${#CLI_SET[@]}" -eq 0 ] || die "--$PROFILE_FLAG takes no setting flags. To change a profile, use --edit-profile." ;;
+    esac
+    return 0
 }
 
 # Carry a folder over from its old hyphenated name (the library state dir)
@@ -627,6 +654,12 @@ resolve_config() {
     elif [ "$EXPLICIT_PROFILE" -ne 0 ]; then
         die "Profile not found: $CONFIG_FILE"
     fi
+    apply_cli_settings
+}
+
+# Settings from flags, on top of whatever is loaded
+apply_cli_settings() {
+    local k
     # --archive-dir on its own means "archive the originals there"
     if [ -n "${CLI_SET[ARCHIVE_DIR]:-}" ] && [ -z "${CLI_SET[ORIGINALS]+x}" ]; then
         CLI_SET[ORIGINALS]=archive
@@ -1014,11 +1047,16 @@ desc_height() {
 menu_head() { printf ' %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
 menu_item() { printf '  %s%2d%s  %-15s  %s\n' "$C_CYN" "$1" "$C_RST" "$2" "$3"; }
 
+menu_profile_label() {
+    if [ "$EDIT_MODE" -ne 0 ]; then printf 'editing profile: %s' "$PROFILE_NAME"
+    else printf 'profile: %s' "$PROFILE_NAME"; fi
+}
+
 draw_menu() {
     local dry="off"
     [ "$DRY_RUN" -ne 0 ] && dry="${C_YEL}ON${C_RST}"
     [ -t 1 ] && printf '\e[H\e[2J'
-    printf '%sMedia Transcode (podman) v%s%s   profile: %s\n' "$C_BLD" "$VERSION" "$C_RST" "$PROFILE_NAME"
+    printf '%sMedia Transcode (podman) v%s%s   %s\n' "$C_BLD" "$VERSION" "$C_RST" "$(menu_profile_label)"
     rule
     menu_head "Which files"
     menu_item 1  "Input dir"       "$( [ -n "$INPUT_DIR" ] && printf '%s' "$INPUT_DIR" || printf '%s(not set)%s' "$C_RED" "$C_RST")"
@@ -1040,8 +1078,13 @@ draw_menu() {
     menu_item 15 "In-progress dir" "$(opt_or_none "$IN_PROGRESS_DIR" "none, originals stay put while encoding")"
     menu_item 16 "Advanced"        "presets, x265 params, GPU decode $GPU_DECODE, nice $NICE, extensions, image ${FFMPEG_CONTAINER##*/}"
     rule
-    printf '  %sEnter%s start   %s1-16%s change   %ss%s save profile   %sn%s dry run: %s   %sq%s quit\n' \
-        "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry" "$C_BLD" "$C_RST"
+    if [ "$EDIT_MODE" -ne 0 ]; then
+        printf '  %sEnter%s save to %s   %s1-16%s change   %ss%s save as   %sq%s quit without saving\n' \
+            "$C_BLD" "$C_RST" "$PROFILE_NAME" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST"
+    else
+        printf '  %sEnter%s start   %s1-16%s change   %ss%s save profile   %sn%s dry run: %s   %sq%s quit\n' \
+            "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry" "$C_BLD" "$C_RST"
+    fi
     if [ -n "$MENU_MSG" ]; then printf '\n%s\n' "$MENU_MSG"; MENU_MSG=""; fi
 }
 
@@ -1142,6 +1185,24 @@ edit_item() {
     return 0
 }
 
+# Enter in the editor: save back to the profile. Problems (a folder that
+# isn't mounted right now, say) are shown, and saving anyway is allowed.
+menu_save_edit() {
+    local e file
+    file=$(profile_path "$PROFILE_NAME")
+    if ! validate_settings; then
+        printf '\n  %sThese would stop a run:%s\n' "$C_YEL" "$C_RST"
+        for e in "${VALIDATION_ERRORS[@]}"; do printf '    - %s\n' "$e"; done
+        ask_yes_no "  Save '$PROFILE_NAME' anyway?" N || return 1
+    fi
+    if ! settings_changed; then info "No changes to '$PROFILE_NAME'."; return 0; fi
+    save_config "$file" || { MENU_MSG="${C_RED}Could not write${C_RST} $file"; return 1; }
+    printf '\n'
+    print_changes || true
+    info "Saved profile '$PROFILE_NAME'."
+    return 0
+}
+
 run_menu() {
     local choice name file e
     while true; do
@@ -1149,6 +1210,10 @@ run_menu() {
         read -r -p "> " choice || { printf '\n'; exit 0; }
         case ${choice,,} in
             "")
+                if [ "$EDIT_MODE" -ne 0 ]; then
+                    menu_save_edit && return 0
+                    continue
+                fi
                 if validate_settings; then
                     if [ "$ORIGINALS" = delete ] && [ "$DRY_RUN" -eq 0 ]; then
                         ask_yes_no "Originals will be permanently deleted after each verified transcode. Continue?" N || continue
@@ -1168,8 +1233,11 @@ run_menu() {
                 else
                     MENU_MSG="${C_RED}Could not write${C_RST} $file"
                 fi ;;
-            n)  DRY_RUN=$(( 1 - DRY_RUN )) ;;
-            q)  exit 0 ;;
+            n)  [ "$EDIT_MODE" -ne 0 ] || DRY_RUN=$(( 1 - DRY_RUN )) ;;
+            q)  if [ "$EDIT_MODE" -ne 0 ] && settings_changed; then
+                    ask_yes_no "  Quit without saving your changes to '$PROFILE_NAME'?" N || continue
+                fi
+                exit 0 ;;
             *)  if [[ $choice =~ ^[0-9]+$ ]]; then edit_item "$((10#$choice))"; else MENU_MSG="Unknown choice '$choice'."; fi ;;
         esac
     done
@@ -2389,6 +2457,112 @@ on_usr1() {
 # ===========================================================================
 # Main
 # ===========================================================================
+# ===========================================================================
+# Profile commands: --list-profiles, --show-profile, --edit-profile,
+# --delete-profile
+# ===========================================================================
+declare -A SNAPSHOT=()
+take_snapshot() {
+    local k
+    SNAPSHOT=()
+    for k in "${SETTING_KEYS[@]}"; do SNAPSHOT[$k]=${!k}; done
+}
+
+key_to_flag() { local f=${1,,}; printf -- '--%s' "${f//_/-}"; }
+shown_value() { if [ -n "$1" ]; then printf '%s' "$1"; else printf '(empty)'; fi; }
+
+# Prints the settings that differ from the snapshot, as flags. Returns 1
+# when nothing changed.
+print_changes() {
+    local k n=0
+    for k in "${SETTING_KEYS[@]}"; do
+        [ "${SNAPSHOT[$k]}" = "${!k}" ] && continue
+        printf '  %-22s %s -> %s\n' "$(key_to_flag "$k")" "$(shown_value "${SNAPSHOT[$k]}")" "$(shown_value "${!k}")"
+        n=$(( n + 1 ))
+    done
+    [ "$n" -gt 0 ]
+}
+
+settings_changed() {
+    local k
+    for k in "${SETTING_KEYS[@]}"; do [ "${SNAPSHOT[$k]}" = "${!k}" ] || return 0; done
+    return 1
+}
+
+need_profile_file() {
+    local file
+    file=$(profile_path "$1")
+    [ -f "$file" ] || die "No profile named '$1' ($file). Make one with --save-profile $1, or see --list-profiles."
+    printf '%s' "$file"
+}
+
+list_profiles() {
+    local f name dir n=0
+    printf 'Profiles in %s:\n' "$CONFIG_DIR"
+    for f in "$CONFIG_DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        name=${f##*/}; name=${name%.conf}
+        # A subshell, so loading it doesn't touch this run's settings
+        dir=$( load_config "$f" >/dev/null 2>&1; printf '%s' "$INPUT_DIR" )
+        printf '  %-20s %s\n' "$name" "${dir:-(no input dir)}"
+        n=$(( n + 1 ))
+    done
+    if [ "$n" -eq 0 ]; then
+        printf '  (none yet. Make one with --save-profile NAME.)\n'
+    else
+        printf '"default" loads by itself when no --profile is given.\n'
+    fi
+}
+
+show_profile() {
+    local file k mark
+    file=$(need_profile_file "$1")
+    take_snapshot
+    load_config "$file"
+    normalize_settings
+    printf 'Profile %s (%s)\n' "$1" "$file"
+    for k in "${SETTING_KEYS[@]}"; do
+        mark=" "; [ "${SNAPSHOT[$k]}" = "${!k}" ] || mark="*"
+        printf ' %s %-22s %s\n' "$mark" "$(key_to_flag "$k")" "$(shown_value "${!k}")"
+    done
+    printf '* = differs from the built-in default\n'
+}
+
+delete_profile() {
+    local file
+    file=$(need_profile_file "$1")
+    if [ "$ASSUME_YES" -eq 0 ]; then
+        [ -t 0 ] || die "--delete-profile asks first, which needs a terminal. Add --yes to delete without asking."
+        ask_yes_no "Delete profile '$1' ($file)?" N || { info "Kept."; return 0; }
+    fi
+    rm -f -- "$file" || die "Could not delete $file"
+    info "Deleted profile '$1'."
+}
+
+# --edit-profile NAME. With setting flags: change those, save, exit. With
+# none: open the settings screen on the profile; Enter saves it back.
+edit_profile() {
+    local file name=$1 cli_count=${#CLI_SET[@]}
+    file=$(need_profile_file "$name")
+    PROFILE_NAME=$name; CONFIG_FILE=$file; EXPLICIT_PROFILE=1
+    load_config "$file"
+    normalize_settings
+    take_snapshot
+    if [ "$cli_count" -gt 0 ]; then
+        apply_cli_settings
+        normalize_settings
+        if ! print_changes; then info "No changes: '$name' already has those settings."; return 0; fi
+        if [ "$DRY_RUN" -ne 0 ]; then info "Dry run: '$name' was not saved."; return 0; fi
+        save_config "$file" || die "Could not write $file"
+        info "Saved profile '$name'."
+        return 0
+    fi
+    [ -t 0 ] || die "--edit-profile with no setting flags opens the settings screen, which needs a terminal. To change settings from a script, give them as flags: --edit-profile $name --quality 22"
+    detect_ffmpeg
+    EDIT_MODE=1
+    run_menu
+}
+
 main() {
     local missing=() cmd
     for cmd in awk sed grep find sort cut df wc tail md5sum date mkdir mv rm; do
@@ -2402,6 +2576,12 @@ main() {
 
     parse_args "$@"
     adopt_base_profiles
+    case $PROFILE_ACTION in
+        list)   list_profiles; exit 0 ;;
+        show)   show_profile "$PROFILE_TARGET"; exit 0 ;;
+        delete) delete_profile "$PROFILE_TARGET"; exit 0 ;;
+        edit)   edit_profile "$PROFILE_TARGET"; exit 0 ;;
+    esac
     resolve_config
     normalize_settings
     detect_ffmpeg
