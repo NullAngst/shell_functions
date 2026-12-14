@@ -15,7 +15,7 @@ jobs:
       - name: Install the tools the checks use
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck bubblewrap squashfs-tools dbus xdg-dbus-proxy
+          sudo apt-get install -y shellcheck bubblewrap squashfs-tools dbus xdg-dbus-proxy ffmpeg
 
       # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor,
       # which stops bwrap. Fine to lift on a throwaway runner.
@@ -29,3 +29,9 @@ jobs:
 
       - name: AppImageContain tests
         run: AIC_REQUIRE_SANDBOX=1 bash tests/appimage_contain_test.sh
+
+      # Real encodes on small generated clips. The runner's ffmpeg is older
+      # than the one in the podman image, so this can't catch problems only
+      # newer ffmpeg has.
+      - name: media_transcode tests
+        run: MT_REQUIRE=1 bash tests/media_transcode_test.sh

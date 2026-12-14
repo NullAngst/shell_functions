@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-readonly VERSION="12"
+readonly VERSION="13"
 readonly PROG=${0##*/}
 
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
@@ -31,7 +31,7 @@ fi
 # ===========================================================================
 SETTING_KEYS=(
     INPUT_DIR LARGER_THAN SKIP_CODECS EXTENSIONS ORDER
-    ENCODER QUALITY MAX_HEIGHT BIT_DEPTH LOSSLESS_AUDIO GIVE_UP_AT
+    ENCODER QUALITY MAX_HEIGHT BIT_DEPTH LOSSLESS_AUDIO AUDIO_LANGUAGES SUBTITLE_LANGUAGES GIVE_UP_AT
     HDR TONEMAP_BACKEND TONEMAP_CURVE
     ORIGINALS ARCHIVE_DIR OUTPUT_DIR OUTPUT_SUFFIX TEMP_DIR IN_PROGRESS_DIR
     X265_PRESET X265_PARAMS NVENC_PRESET VAAPI_DEVICE GPU_DECODE NICE
@@ -46,6 +46,8 @@ QUALITY="15"
 MAX_HEIGHT="720"
 BIT_DEPTH="8"
 LOSSLESS_AUDIO="keep"
+AUDIO_LANGUAGES="eng"
+SUBTITLE_LANGUAGES="eng"
 GIVE_UP_AT="90"
 HDR="tonemap"
 TONEMAP_BACKEND="auto"
@@ -77,6 +79,9 @@ PROFILE_NAME="default"
 EXPLICIT_PROFILE=0
 CONFIG_FILE=""
 SAVE_PROFILE=""
+# --list-profiles / --show-profile / --edit-profile / --remove-profile
+PROFILE_ACTION=""; PROFILE_TARGET=""; PROFILE_FLAG=""
+EDIT_MODE=0
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/media_transcode"
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/media_transcode"
 RUN_LOG="$LOG_DIR/transcode.log"
@@ -306,8 +311,17 @@ How to encode
       --lossless-audio WHAT   keep, eac3, aac or opus. Re-encodes TrueHD, DTS-HD MA, FLAC, ALAC
                               and PCM tracks to that codec. Lossy tracks are always copied.
                               Default $LOSSLESS_AUDIO
+      --audio-languages LIST  Keep only audio tracks in these languages, comma separated,
+                              like eng or eng,fre. Tracks with no language tag are always
+                              kept, and if no track is in a listed language, all audio is
+                              kept. "" keeps every track. Default $AUDIO_LANGUAGES
+      --subtitle-languages LIST
+                              The same for subtitles, except that with no match there are
+                              no subtitles. "" keeps every track. Default $SUBTITLE_LANGUAGES
       --give-up-at PCT        Stop encoding a file and keep the original once the new file
-                              reaches PCT% of the original's size. 0 = never. Default $GIVE_UP_AT
+                              reaches PCT% of the original's size, or once it's on track to:
+                              the size is projected at 10% and 25% of the way through.
+                              0 = never. Default $GIVE_UP_AT
 
 HDR sources (HDR10, HDR10+, HLG, Dolby Vision, BT.2020)
       --hdr WHAT              tonemap: convert them to SDR BT.709
@@ -353,6 +367,16 @@ Profiles
                               --profile is given.
       --save-profile NAME     Save the settings from this command line as profile NAME
                               and carry on
+      --list-profiles         List saved profiles and the folder each one scans
+      --show-profile NAME     Print every setting in profile NAME as a flag, with * where
+                              it differs from the built-in default
+      --edit-profile NAME     Change a saved profile. With setting flags it changes those,
+                              saves and exits: --edit-profile movies --quality 22. With none
+                              it opens the settings screen on that profile, and Enter saves.
+                              Add -n to see what would change without saving.
+      --remove-profile NAME   Remove profile NAME. Asks first, unless --yes is given.
+                              In the settings screen the same jobs are on keys: l load,
+                              e edit, s save, r remove.
 
 Running
   -n, --dry-run               Show what would happen, change nothing
@@ -369,6 +393,7 @@ Long options also take --option=value. Short ones can be grouped, like -ny.
 During a run
   Ctrl+C                      Stop now. The half-written file is deleted and an original in
                               the in-progress dir is put back.
+  kill <pid>                  Stop now, same as Ctrl+C.
   kill -USR1 <pid>            Finish the current file, then stop.
 
 Files it creates
@@ -471,8 +496,8 @@ valid_profile_name() { [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != .* ]]; }
 # ===========================================================================
 # Every setting key is a long option that takes a value (MAX_HEIGHT is
 # --max-height). These are the others.
-RUN_WITH_VALUE=" limit profile save-profile set audio audio-codec "
-RUN_FLAGS=" dry-run yes help version "
+RUN_WITH_VALUE=" limit profile save-profile show-profile edit-profile remove-profile set audio audio-codec "
+RUN_FLAGS=" dry-run yes help version list-profiles "
 
 # Flags from before version 12. They still work, with a warning naming the
 # new one. "flag=value" means the old flag took no value of its own.
@@ -557,6 +582,13 @@ parse_args() {
             save-profile)
                 SAVE_PROFILE=${val%.conf}
                 valid_profile_name "$SAVE_PROFILE" || die "Invalid profile name: $val" ;;
+            list-profiles|show-profile|edit-profile|remove-profile)
+                [ -z "$PROFILE_ACTION" ] || die "Use one of --list-profiles, --show-profile, --edit-profile or --remove-profile at a time."
+                PROFILE_ACTION=${name%-profile*}; PROFILE_FLAG=$name
+                if [ "$name" != list-profiles ]; then
+                    PROFILE_TARGET=${val%.conf}
+                    valid_profile_name "$PROFILE_TARGET" || die "Invalid profile name: $val"
+                fi ;;
             dry-run)  DRY_RUN=1 ;;
             yes)      ASSUME_YES=1 ;;
             help)     usage; exit 0 ;;
@@ -575,6 +607,15 @@ parse_args() {
     done
     shift $(( OPTIND - 1 ))
     [ "$#" -eq 0 ] || die "Unexpected argument: $1 (see --help)"
+    case $PROFILE_ACTION in
+        "") ;;
+        edit)
+            [ "$EXPLICIT_PROFILE" -eq 0 ] || die "--edit-profile loads the profile itself; leave out --profile."
+            [ -z "$SAVE_PROFILE" ] || die "--edit-profile saves to the same profile. To copy one under a new name: --profile OLD --save-profile NEW" ;;
+        *)
+            [ "${#CLI_SET[@]}" -eq 0 ] || die "--$PROFILE_FLAG takes no setting flags. To change a profile, use --edit-profile." ;;
+    esac
+    return 0
 }
 
 # Carry a config or log dir over from its old hyphenated name
@@ -595,6 +636,12 @@ resolve_config() {
     elif [ "$EXPLICIT_PROFILE" -ne 0 ]; then
         die "Profile not found: $CONFIG_FILE"
     fi
+    apply_cli_settings
+}
+
+# Settings from flags, on top of whatever is loaded
+apply_cli_settings() {
+    local k
     # --archive-dir on its own means "archive the originals there"
     if [ -n "${CLI_SET[ARCHIVE_DIR]:-}" ] && [ -z "${CLI_SET[ORIGINALS]+x}" ]; then
         CLI_SET[ORIGINALS]=archive
@@ -667,6 +714,15 @@ canon_dir_var() {
     printf -v "$var" '%s' "$v"
 }
 
+# "ENG, fre," becomes "eng,fre"
+norm_lang_list() {
+    local l=${1,,}
+    l=${l//[[:space:]]/}
+    while [[ $l == *,,* ]]; do l=${l//,,/,}; done
+    l=${l#,}; l=${l%,}
+    printf '%s' "$l"
+}
+
 normalize_settings() {
     local d c out="" exts=() codecs=()
     ENCODER=${ENCODER,,}
@@ -698,6 +754,8 @@ normalize_settings() {
     read -r -a exts <<< "$EXTENSIONS" || true
     EXTENSIONS="${exts[*]}"
     MAX_HEIGHT=${MAX_HEIGHT%[pP]}
+    AUDIO_LANGUAGES=$(norm_lang_list "$AUDIO_LANGUAGES")
+    SUBTITLE_LANGUAGES=$(norm_lang_list "$SUBTITLE_LANGUAGES")
     GIVE_UP_AT=${GIVE_UP_AT%\%}
     for d in INPUT_DIR ARCHIVE_DIR OUTPUT_DIR TEMP_DIR IN_PROGRESS_DIR; do canon_dir_var "$d"; done
     # An output dir equal to the input dir is the same as "next to the original"
@@ -744,6 +802,8 @@ validate_settings() {
         *) verr "Lossless audio (--lossless-audio): keep, eac3, aac or opus." ;;
     esac
     is_int_range "$GIVE_UP_AT" 0 100 || verr "Give up at (--give-up-at): a percentage from 0 to 100."
+    [[ $AUDIO_LANGUAGES =~ ^[a-z,-]*$ ]] || verr "Languages (--audio-languages): language codes separated by commas, like eng or eng,fre."
+    [[ $SUBTITLE_LANGUAGES =~ ^[a-z,-]*$ ]] || verr "Languages (--subtitle-languages): language codes separated by commas, like eng."
 
     case $ORIGINALS in
         archive)
@@ -880,9 +940,17 @@ desc_order() {
     esac
 }
 
+desc_languages() {
+    if [ -z "$AUDIO_LANGUAGES" ] && [ -z "$SUBTITLE_LANGUAGES" ]; then
+        printf 'all tracks kept'
+    else
+        printf 'audio %s, subtitles %s' "${AUDIO_LANGUAGES:-all}" "${SUBTITLE_LANGUAGES:-all}"
+    fi
+}
+
 desc_audio() {
     if [ "$LOSSLESS_AUDIO" = keep ]; then
-        printf 'keep, every audio track is copied as is'
+        printf 'keep, lossless tracks are copied as is'
     else
         printf 're-encode lossless tracks to %s, copy the rest' "${LOSSLESS_AUDIO^^}"
     fi
@@ -890,7 +958,7 @@ desc_audio() {
 
 desc_give_up() {
     if is_int_range "$GIVE_UP_AT" 1 100; then
-        printf '%s%%, keep the original if the new file gets that big' "$GIVE_UP_AT"
+        printf '%s%%, keep the original if the new file gets, or is on track to get, that big' "$GIVE_UP_AT"
     else
         printf 'never, always finish the encode'
     fi
@@ -927,11 +995,16 @@ desc_height() {
 menu_head() { printf ' %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
 menu_item() { printf '  %s%2d%s  %-15s  %s\n' "$C_CYN" "$1" "$C_RST" "$2" "$3"; }
 
+menu_profile_label() {
+    if [ "$EDIT_MODE" -ne 0 ]; then printf 'editing profile: %s' "$PROFILE_NAME"
+    else printf 'profile: %s' "$PROFILE_NAME"; fi
+}
+
 draw_menu() {
     local dry="off"
     [ "$DRY_RUN" -ne 0 ] && dry="${C_YEL}ON${C_RST}"
     [ -t 1 ] && printf '\e[H\e[2J'
-    printf '%sMedia Transcode v%s%s   profile: %s\n' "$C_BLD" "$VERSION" "$C_RST" "$PROFILE_NAME"
+    printf '%sMedia Transcode v%s%s   %s\n' "$C_BLD" "$VERSION" "$C_RST" "$(menu_profile_label)"
     rule
     menu_head "Which files"
     menu_item 1  "Input dir"       "$( [ -n "$INPUT_DIR" ] && printf '%s' "$INPUT_DIR" || printf '%s(not set)%s' "$C_RED" "$C_RST")"
@@ -944,17 +1017,27 @@ draw_menu() {
     menu_item 7  "Max height"      "$(desc_height)"
     menu_item 8  "Bit depth"       "${BIT_DEPTH}-bit"
     menu_item 9  "Lossless audio"  "$(desc_audio)"
-    menu_item 10 "Give up at"      "$(desc_give_up)"
-    menu_item 11 "HDR"             "$(desc_hdr)"
+    menu_item 10 "Languages"       "$(desc_languages)"
+    menu_item 11 "Give up at"      "$(desc_give_up)"
+    menu_item 12 "HDR"             "$(desc_hdr)"
     menu_head "Where files go"
-    menu_item 12 "Output"          "$(desc_output)"
-    menu_item 13 "Originals"       "$(desc_originals)"
-    menu_item 14 "Temp dir"        "$(opt_or_none "$TEMP_DIR" "none, encode straight into the output folder")"
-    menu_item 15 "In-progress dir" "$(opt_or_none "$IN_PROGRESS_DIR" "none, originals stay put while encoding")"
-    menu_item 16 "Advanced"        "presets, x265 params, GPU decode $GPU_DECODE, nice $NICE, extensions"
+    menu_item 13 "Output"          "$(desc_output)"
+    menu_item 14 "Originals"       "$(desc_originals)"
+    menu_item 15 "Temp dir"        "$(opt_or_none "$TEMP_DIR" "none, encode straight into the output folder")"
+    menu_item 16 "In-progress dir" "$(opt_or_none "$IN_PROGRESS_DIR" "none, originals stay put while encoding")"
+    menu_item 17 "Advanced"        "presets, x265 params, GPU decode $GPU_DECODE, nice $NICE, extensions"
     rule
-    printf '  %sEnter%s start   %s1-16%s change   %ss%s save profile   %sn%s dry run: %s   %sq%s quit\n' \
-        "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry" "$C_BLD" "$C_RST"
+    if [ "$EDIT_MODE" -ne 0 ]; then
+        local leave="quit"; [ "$EDIT_MODE" -eq 2 ] && leave="back"
+        printf '  %sEnter%s save to %s   %s1-17%s change   %sq%s %s without saving\n' \
+            "$C_BLD" "$C_RST" "$PROFILE_NAME" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$leave"
+        printf '  %ss%s save as another name\n' "$C_BLD" "$C_RST"
+    else
+        printf '  %sEnter%s start   %s1-17%s change   %sn%s dry run: %s   %sq%s quit\n' \
+            "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry" "$C_BLD" "$C_RST"
+        printf '  Profiles: %sl%s load   %se%s edit   %ss%s save   %sr%s remove\n' \
+            "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST"
+    fi
     if [ -n "$MENU_MSG" ]; then printf '\n%s\n' "$MENU_MSG"; MENU_MSG=""; fi
 }
 
@@ -1029,25 +1112,98 @@ edit_item() {
         6)  prompt_int "$(quality_label), 0-51 (lower = better quality, bigger file)" "$QUALITY" 0 51 && QUALITY=$REPLY_VAL ;;
         7)  prompt_int "Downscale anything taller than this, e.g. 720 or 1080 (0 = keep resolution)" "$MAX_HEIGHT" 0 8640 && MAX_HEIGHT=$REPLY_VAL ;;
         8)  prompt_choice "Bit depth" "$BIT_DEPTH" 8 10 && BIT_DEPTH=$REPLY_VAL ;;
+        10) printf '%s\n' "    Comma-separated codes like eng or eng,fre. Tracks with no language tag are always kept."
+            printf '%s\n' "    If no audio track is in a listed language, all audio is kept. Empty keeps every track."
+            while prompt_text "Audio languages to keep" "$AUDIO_LANGUAGES"; do
+                REPLY_VAL=$(norm_lang_list "$REPLY_VAL")
+                [[ $REPLY_VAL =~ ^[a-z,-]*$ ]] && { AUDIO_LANGUAGES=$REPLY_VAL; break; }
+                printf '%s\n' "  Use codes separated by commas, like eng or eng,fre."
+            done
+            while prompt_text "Subtitle languages to keep" "$SUBTITLE_LANGUAGES"; do
+                REPLY_VAL=$(norm_lang_list "$REPLY_VAL")
+                [[ $REPLY_VAL =~ ^[a-z,-]*$ ]] && { SUBTITLE_LANGUAGES=$REPLY_VAL; break; }
+                printf '%s\n' "  Use codes separated by commas, like eng."
+            done ;;
         9)  printf '%s\n' "    Lossless tracks are TrueHD, DTS-HD MA, FLAC, ALAC and PCM. Lossy tracks are always copied."
             printf '%s\n' "    keep: copy them too   eac3: widest device support (max 5.1)   aac: plays anywhere   opus: smallest"
             prompt_choice "Lossless audio" "$LOSSLESS_AUDIO" keep eac3 aac opus && LOSSLESS_AUDIO=$REPLY_VAL ;;
-        10) prompt_int "Give up and keep the original when the new file reaches this % of its size (0 = never)" "$GIVE_UP_AT" 0 100 && GIVE_UP_AT=$REPLY_VAL ;;
-        11) edit_hdr ;;
-        12) prompt_dir "Output dir, subfolders mirrored (empty = next to the original)" "$OUTPUT_DIR" 1 && OUTPUT_DIR=$REPLY_VAL
+        11) prompt_int "Give up and keep the original when the new file reaches this % of its size (0 = never)" "$GIVE_UP_AT" 0 100 && GIVE_UP_AT=$REPLY_VAL ;;
+        12) edit_hdr ;;
+        13) prompt_dir "Output dir, subfolders mirrored (empty = next to the original)" "$OUTPUT_DIR" 1 && OUTPUT_DIR=$REPLY_VAL
             while prompt_text "Output suffix, added to new file names (may be empty)" "$OUTPUT_SUFFIX"; do
                 [[ $REPLY_VAL =~ ^[A-Za-z0-9._\ -]*$ ]] && { OUTPUT_SUFFIX=$REPLY_VAL; break; }
                 printf '%s\n' "  Letters, digits, space, '.', '_' and '-' only."
             done ;;
-        13) prompt_choice "Once a new file checks out, its original is" "$ORIGINALS" keep archive delete && ORIGINALS=$REPLY_VAL
+        14) prompt_choice "Once a new file checks out, its original is" "$ORIGINALS" keep archive delete && ORIGINALS=$REPLY_VAL
             [ "$ORIGINALS" = archive ] && prompt_dir "Archive dir, subfolders mirrored" "$ARCHIVE_DIR" && ARCHIVE_DIR=$REPLY_VAL ;;
-        14) prompt_dir "Temp dir, new files are written here while encoding (empty = none)" "$TEMP_DIR" 1 && TEMP_DIR=$REPLY_VAL ;;
-        15) prompt_dir "In-progress dir, originals wait here while encoding (empty = none)" "$IN_PROGRESS_DIR" 1 && IN_PROGRESS_DIR=$REPLY_VAL ;;
-        16) edit_advanced ;;
+        15) prompt_dir "Temp dir, new files are written here while encoding (empty = none)" "$TEMP_DIR" 1 && TEMP_DIR=$REPLY_VAL ;;
+        16) prompt_dir "In-progress dir, originals wait here while encoding (empty = none)" "$IN_PROGRESS_DIR" 1 && IN_PROGRESS_DIR=$REPLY_VAL ;;
+        17) edit_advanced ;;
         *)  MENU_MSG="No item $1." ;;
     esac
     normalize_settings
     # A prompt cut short by Ctrl+D just leaves the setting as it was
+    return 0
+}
+
+# Enter in the editor: save back to the profile. Problems (a folder that
+# isn't mounted right now, say) are shown, and saving anyway is allowed.
+menu_save_edit() {
+    local e file
+    file=$(profile_path "$PROFILE_NAME")
+    if ! validate_settings; then
+        printf '\n  %sThese would stop a run:%s\n' "$C_YEL" "$C_RST"
+        for e in "${VALIDATION_ERRORS[@]}"; do printf '    - %s\n' "$e"; done
+        ask_yes_no "  Save '$PROFILE_NAME' anyway?" N || return 1
+    fi
+    if ! settings_changed; then
+        if [ "$EDIT_MODE" -eq 2 ]; then MENU_MSG="No changes to '$PROFILE_NAME'."; else info "No changes to '$PROFILE_NAME'."; fi
+        return 0
+    fi
+    save_config "$file" || { MENU_MSG="${C_RED}Could not write${C_RST} $file"; return 1; }
+    if [ "$EDIT_MODE" -eq 2 ]; then
+        MENU_MSG="${C_GRN}Saved${C_RST} '$PROFILE_NAME':"$'\n'"$(print_changes)"
+    else
+        printf '\n'
+        print_changes || true
+        info "Saved profile '$PROFILE_NAME'."
+    fi
+    return 0
+}
+
+# Lists the saved profiles, numbered, and asks for one by number or name.
+# Sets REPLY_VAL to the name. Returns 1 if none is picked.
+pick_profile() {
+    local prompt=$1 names=() i choice dir
+    mapfile -t names < <(profile_names)
+    if [ "${#names[@]}" -eq 0 ]; then MENU_MSG="No saved profiles yet. s saves the settings on screen as one."; return 1; fi
+    printf '\n'
+    for i in "${!names[@]}"; do
+        dir=$(profile_input_dir "$(profile_path "${names[i]}")")
+        printf '    %s%2d%s  %-20s %s\n' "$C_CYN" "$(( i + 1 ))" "$C_RST" "${names[i]}" "${dir:-(no input dir)}"
+    done
+    read -e -r -p "  $prompt (number or name, empty to cancel): " choice || return 1
+    [ -n "$choice" ] || return 1
+    if [[ $choice =~ ^[0-9]+$ ]] && [ "$(( 10#$choice ))" -ge 1 ] && [ "$(( 10#$choice ))" -le "${#names[@]}" ]; then
+        REPLY_VAL=${names[$(( 10#$choice - 1 ))]}
+    elif [ -f "$(profile_path "${choice%.conf}")" ]; then
+        REPLY_VAL=${choice%.conf}
+    else
+        MENU_MSG="No profile named '$choice'."
+        return 1
+    fi
+}
+
+# Load a profile in the settings screen. It replaces everything on screen,
+# flags given on the command line included, starting from the defaults.
+menu_load_profile() {
+    local old_image=${FFMPEG_CONTAINER:-}
+    restore_defaults
+    load_config "$(profile_path "$1")" 2>/dev/null
+    normalize_settings
+    PROFILE_NAME=$1; CONFIG_FILE=$(profile_path "$1")
+    # Another ffmpeg can do different things, so check again
+    [ "${FFMPEG_CONTAINER:-}" = "$old_image" ] || detect_ffmpeg
     return 0
 }
 
@@ -1058,6 +1214,12 @@ run_menu() {
         read -r -p "> " choice || { printf '\n'; exit 0; }
         case ${choice,,} in
             "")
+                if [ "$EDIT_MODE" -ne 0 ]; then
+                    menu_save_edit || continue
+                    [ "$EDIT_MODE" -eq 2 ] || return 0
+                    EDIT_MODE=0
+                    continue
+                fi
                 if validate_settings; then
                     if [ "$ORIGINALS" = delete ] && [ "$DRY_RUN" -eq 0 ]; then
                         ask_yes_no "Originals will be permanently deleted after each verified transcode. Continue?" N || continue
@@ -1077,8 +1239,43 @@ run_menu() {
                 else
                     MENU_MSG="${C_RED}Could not write${C_RST} $file"
                 fi ;;
-            n)  DRY_RUN=$(( 1 - DRY_RUN )) ;;
-            q)  exit 0 ;;
+            n)  [ "$EDIT_MODE" -ne 0 ] || DRY_RUN=$(( 1 - DRY_RUN )) ;;
+            l|e|r)
+                if [ "$EDIT_MODE" -ne 0 ]; then
+                    MENU_MSG="Finish editing '$PROFILE_NAME' first: Enter saves it, q leaves without saving."
+                    continue
+                fi
+                case ${choice,,} in
+                    l)  pick_profile "Load which profile" || continue
+                        menu_load_profile "$REPLY_VAL"
+                        MENU_MSG="Loaded '$REPLY_VAL'. Enter starts a run with it." ;;
+                    e)  pick_profile "Edit which profile" || continue
+                        menu_load_profile "$REPLY_VAL"
+                        take_snapshot
+                        EDIT_MODE=2 ;;
+                    r)  pick_profile "Remove which profile" || continue
+                        name=$REPLY_VAL; file=$(profile_path "$name")
+                        ask_yes_no "  Remove profile '$name' ($file)?" N || { MENU_MSG="Kept '$name'."; continue; }
+                        if rm -f -- "$file"; then
+                            MENU_MSG="Removed '$name'."
+                            [ "$name" = "$PROFILE_NAME" ] && MENU_MSG+=" Its settings are still on screen; s saves them again."
+                        else
+                            MENU_MSG="${C_RED}Could not remove${C_RST} $file"
+                        fi ;;
+                esac ;;
+            q)  if [ "$EDIT_MODE" -eq 2 ]; then
+                    if settings_changed; then
+                        ask_yes_no "  Leave without saving your changes to '$PROFILE_NAME'?" N || continue
+                        restore_snapshot
+                        MENU_MSG="Left '$PROFILE_NAME' as it was."
+                    fi
+                    EDIT_MODE=0
+                    continue
+                fi
+                if [ "$EDIT_MODE" -ne 0 ] && settings_changed; then
+                    ask_yes_no "  Quit without saving your changes to '$PROFILE_NAME'?" N || continue
+                fi
+                exit 0 ;;
             *)  if [[ $choice =~ ^[0-9]+$ ]]; then edit_item "$((10#$choice))"; else MENU_MSG="Unknown choice '$choice'."; fi ;;
         esac
     done
@@ -1488,11 +1685,83 @@ join_parts() {
     printf '%s' "${out:-none}"
 }
 
+# "fre,ger,fre" becomes "fre,ger"
+uniq_join() {
+    local x joined="" seen_csv=","
+    for x in "$@"; do
+        case $seen_csv in *",$x,"*) continue ;; esac
+        seen_csv+="$x,"; joined+="${joined:+,}$x"
+    done
+    printf '%s' "$joined"
+}
+
 is_lossless_audio() {
     case $1 in
         truehd|mlp|flac|alac|ape|wavpack|tta|pcm_*) return 0 ;;
         dts) [[ $2 == *"HD MA"* ]] && return 0 ;;
     esac
+    return 1
+}
+
+# One code per language, so "en", "eng" and "english" match each other.
+# Covers the usual two-letter, bibliographic and terminology codes.
+lang_canon() {
+    local l=${1,,}
+    l=${l%%-*}; l=${l%%_*}
+    case $l in
+        en|eng|english)        l=eng ;;
+        ja|jpn|japanese)       l=jpn ;;
+        de|ger|deu|german)     l=ger ;;
+        fr|fre|fra|french)     l=fre ;;
+        es|spa|spanish)        l=spa ;;
+        it|ita|italian)        l=ita ;;
+        zh|chi|zho|chinese)    l=chi ;;
+        ko|kor|korean)         l=kor ;;
+        ru|rus|russian)        l=rus ;;
+        pt|por|portuguese)     l=por ;;
+        nl|dut|nld|dutch)      l=dut ;;
+        sv|swe|swedish)        l=swe ;;
+        no|nor|nob|nno|norwegian) l=nor ;;
+        da|dan|danish)         l=dan ;;
+        fi|fin|finnish)        l=fin ;;
+        pl|pol|polish)         l=pol ;;
+        cs|cze|ces|czech)      l=cze ;;
+        hu|hun|hungarian)      l=hun ;;
+        el|gre|ell|greek)      l=gre ;;
+        tr|tur|turkish)        l=tur ;;
+        ar|ara|arabic)         l=ara ;;
+        he|heb|hebrew)         l=heb ;;
+        hi|hin|hindi)          l=hin ;;
+        th|tha|thai)           l=tha ;;
+        uk|ukr|ukrainian)      l=ukr ;;
+        ro|rum|ron|romanian)   l=rum ;;
+    esac
+    printf '%s' "$l"
+}
+
+# 0 when a track's language tag is on the list. Untagged tracks are not.
+lang_listed() {
+    local lang w langs=()
+    lang=$(lang_canon "$1")
+    [ -n "$lang" ] || return 1
+    IFS=, read -r -a langs <<< "$2" || true
+    for w in "${langs[@]}"; do
+        [ "$(lang_canon "$w")" = "$lang" ] && return 0
+    done
+    return 1
+}
+
+# 0 when a track should be kept: no list, no language tag, a tag that says
+# "unknown", or a language on the list
+lang_wanted() {
+    local lang w langs=()
+    [ -n "$2" ] || return 0
+    lang=$(lang_canon "$1")
+    case $lang in ""|und|unk|unknown|mul|mis|zxx) return 0 ;; esac
+    IFS=, read -r -a langs <<< "$2" || true
+    for w in "${langs[@]}"; do
+        [ "$(lang_canon "$w")" = "$lang" ] && return 0
+    done
     return 1
 }
 
@@ -1502,12 +1771,32 @@ is_lossless_audio() {
 MAP_ARGS=(); PLAN_AUDIO=""; PLAN_SUBS=""
 build_stream_args() {
     local i=0 oi=1 idx type codec ch br a_copy=0 a_enc=0 s_copy=0 s_conv=0 att=0
-    local enc_from=() dropped=()
+    local enc_from=() dropped=() lang a_left=() s_left=() a_list=$AUDIO_LANGUAGES a_all=0 a_kept=0
     MAP_ARGS=()
+    # When no audio track is in a listed language, keep all the audio rather
+    # than leave the file silent or with only whatever happened to be untagged
+    if [ -n "$a_list" ]; then
+        while [ -n "${P[streams.stream.$i.index]:-}" ]; do
+            if [ "${P[streams.stream.$i.codec_type]:-}" = audio ]; then
+                a_all=$(( a_all + 1 ))
+                lang_listed "${P[streams.stream.$i.tags.language]:-}" "$a_list" && a_kept=$(( a_kept + 1 ))
+            fi
+            i=$(( i + 1 ))
+        done
+        i=0
+        if [ "$a_all" -gt 0 ] && [ "$a_kept" -eq 0 ]; then a_list=""; a_left=("none in $AUDIO_LANGUAGES, so all kept"); fi
+    fi
     while [ -n "${P[streams.stream.$i.index]:-}" ]; do
         idx=${P[streams.stream.$i.index]}
         type=${P[streams.stream.$i.codec_type]:-}
         codec=${P[streams.stream.$i.codec_name]:-unknown}
+        lang=${P[streams.stream.$i.tags.language]:-}
+        if [ "$type" = audio ] && ! lang_wanted "$lang" "$a_list"; then
+            a_left+=("$lang"); i=$(( i + 1 )); continue
+        fi
+        if [ "$type" = subtitle ] && ! lang_wanted "$lang" "$SUBTITLE_LANGUAGES"; then
+            s_left+=("$lang"); i=$(( i + 1 )); continue
+        fi
         case $type in
             audio)
                 MAP_ARGS+=(-map "0:$idx")
@@ -1550,10 +1839,16 @@ build_stream_args() {
     local parts=()
     [ "$a_copy" -ne 0 ] && parts+=("$a_copy copied")
     [ "$a_enc" -ne 0 ]  && parts+=("$a_enc re-encoded to ${LOSSLESS_AUDIO^^} ($(IFS=,; printf '%s' "${enc_from[*]}"))")
+    if [ -z "$a_list" ] && [ "${#a_left[@]}" -ne 0 ]; then
+        parts+=("${a_left[0]}")
+    elif [ "${#a_left[@]}" -ne 0 ]; then
+        parts+=("${#a_left[@]} left out ($(uniq_join "${a_left[@]}"))")
+    fi
     PLAN_AUDIO=$(join_parts "${parts[@]}")
     parts=()
     [ "$s_copy" -ne 0 ] && parts+=("$s_copy copied")
     [ "$s_conv" -ne 0 ] && parts+=("$s_conv converted to SRT")
+    [ "${#s_left[@]}" -ne 0 ] && parts+=("${#s_left[@]} left out ($(uniq_join "${s_left[@]}"))")
     [ "${#dropped[@]}" -ne 0 ] && parts+=("${#dropped[@]} dropped ($(IFS=,; printf '%s' "${dropped[*]}"): not supported in MKV)")
     [ "$att" -ne 0 ]    && parts+=("$att attachment(s)/fonts kept")
     PLAN_SUBS=$(join_parts "${parts[@]}")
@@ -1603,9 +1898,66 @@ color_tag_vf() {
 # ===========================================================================
 # Progress display (reads ffmpeg -progress output on stdin)
 # ===========================================================================
+# Runs one ffmpeg command in the background with the progress meter reading
+# a FIFO, and waits for it. In the background, a signal reaches our traps at
+# once; in the foreground bash would hold it until ffmpeg finished the whole
+# file. Arguments: ffmpeg log, give-up size in bytes, then the command.
+# Sets ENC_RC to ffmpeg's exit status.
+ENC_PID=""; ENC_RC=0; EARLY_STOP=0; ENC_DIR=""
+run_encode() {
+    local log=$1 limit=$2 fifo pm_pid
+    shift 2
+    ENC_DIR=$(mktemp -d "${TMPDIR:-/tmp}/media_transcode.XXXXXX") || die "Could not make a temp dir."
+    fifo="$ENC_DIR/progress"
+    mkfifo -- "$fifo" || die "Could not make a FIFO in $ENC_DIR."
+    progress_meter "$PR_DUR_US" "$limit" < "$fifo" &
+    pm_pid=$!
+    "$@" 2>>"$log" > "$fifo" &
+    ENC_PID=$!
+    # wait returns early (over 128) whenever a trap runs; keep waiting until
+    # ffmpeg itself has exited
+    ENC_RC=0
+    wait "$ENC_PID" || ENC_RC=$?
+    while [ "$ENC_RC" -gt 128 ] && kill -0 "$ENC_PID" 2>/dev/null; do
+        ENC_RC=0
+        wait "$ENC_PID" || ENC_RC=$?
+    done
+    ENC_PID=""
+    wait "$pm_pid" 2>/dev/null || true
+    rm -rf -- "$ENC_DIR"; ENC_DIR=""
+}
+
+# Ask a running encode to stop, the way Ctrl+C does: ffmpeg closes the file
+# and exits, and podman passes the signal on to it. Waits up to 30 seconds.
+stop_encoder() {
+    local n=0
+    if [ -z "$ENC_PID" ]; then
+        [ -z "$ENC_DIR" ] || rm -rf -- "$ENC_DIR"
+        ENC_DIR=""
+        return 0
+    fi
+    kill -TERM "$ENC_PID" 2>/dev/null || true
+    while kill -0 "$ENC_PID" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$(( n + 1 )); done
+    if kill -0 "$ENC_PID" 2>/dev/null; then kill -KILL "$ENC_PID" 2>/dev/null || true; fi
+    wait "$ENC_PID" 2>/dev/null || true
+    ENC_PID=""
+    [ -z "$ENC_DIR" ] || rm -rf -- "$ENC_DIR"
+    ENC_DIR=""
+}
+
+# The progress meter's signal that the file won't shrink enough
+# shellcheck disable=SC2317,SC2329  # invoked via trap
+on_usr2() {
+    EARLY_STOP=1
+    [ -z "$ENC_PID" ] || kill -TERM "$ENC_PID" 2>/dev/null || true
+}
+
+# Arguments: duration in microseconds, and the give-up size in bytes (0 =
+# none). At 10% and 25% of the way through it projects the final size, and
+# if that reaches the give-up size it tells the script with SIGUSR2.
 progress_meter() {
-    local dur_us=${1:-0} key val out_us=0 speed="" size=0 sp=0 pm=0 bucket=-1
-    local tty=0 eta est line
+    local dur_us=${1:-0} limit=${2:-0} key val out_us=0 speed="" size=0 sp=0 pm=0 bucket=-1
+    local tty=0 eta est line checked=0 cp
     [ -t 1 ] && tty=1
     while IFS='=' read -r key val; do
         case $key in
@@ -1634,6 +1986,21 @@ progress_meter() {
                     est=$(( size * 1000 / pm ))
                     line+="  ~$(fmt_size "$est") final"
                 fi
+                # Check once at 10% and once at 25%, with at least a minute in
+                for cp in 100 250; do
+                    if [ "$limit" -gt 0 ] && [ "$checked" -lt "$cp" ] && [ "$pm" -ge "$cp" ] \
+                       && [ "$out_us" -ge 60000000 ] && [ "$size" -gt 0 ]; then
+                        checked=$cp
+                        est=$(( size * 1000 / pm ))
+                        if [ "$est" -ge "$limit" ]; then
+                            [ "$tty" -ne 0 ] && printf '\r\e[K%s\n' "$line"
+                            printf '  At %d%% it is on track for about %s, past the give-up size of %s. Stopping.\n' \
+                                $(( cp / 10 )) "$(fmt_size "$est")" "$(fmt_size "$limit")"
+                            kill -USR2 "$$" 2>/dev/null || true
+                            tty=0; limit=0; dur_us=0
+                        fi
+                    fi
+                done
                 if [ "$tty" -ne 0 ]; then
                     printf '\r\e[K%s' "$line"
                 elif [ "$dur_us" -gt 0 ] && [ "$(( pm / 100 ))" -gt "$bucket" ]; then
@@ -2000,12 +2367,9 @@ process_one() {
               -f matroska "$encode_path" )
         info "  Encoding with $(attempt_label "$attempt")"
         { printf '### attempt %d (%s)\n### ' "$n_att" "$attempt"; printf '%q ' "${cmd[@]}"; printf '\n'; } >> "$ff_log"
-        # rc is ffmpeg's own exit status, not the progress reader's
-        if "${cmd[@]}" 2>>"$ff_log" | progress_meter "$PR_DUR_US"; then
-            rc=0
-        else
-            rc=${PIPESTATUS[0]}
-        fi
+        run_encode "$ff_log" "$limit" "${cmd[@]}"
+        rc=$ENC_RC
+        [ "$EARLY_STOP" -ne 0 ] && break
         # ffmpeg catches Ctrl+C / SIGTERM and exits normally with 255. Bash then
         # assumes the child dealt with the signal and does not run our trap,
         # so treat that exit as an interrupt ourselves. grep reads a process
@@ -2023,6 +2387,16 @@ process_one() {
         fi
     done
     local elapsed=$(( SECONDS - t0 ))
+
+    if [ "$EARLY_STOP" -ne 0 ]; then
+        EARLY_STOP=0
+        rm -f -- "${CUR_PARTS[@]}"; CUR_PARTS=()
+        return_claim
+        printf '%s\t%s\n' "$size" "$rel" >> "$NOGAIN_LIST"
+        rm -f -- "$ff_log"
+        mark nogain "on track to pass ${GIVE_UP_AT}% of the source size, stopped early after $(fmt_hms "$elapsed"), original kept (will be skipped next time)"
+        return
+    fi
 
     if [ "$rc" -ne 0 ]; then
         rm -f -- "${CUR_PARTS[@]}"; CUR_PARTS=()
@@ -2219,7 +2593,8 @@ print_header() {
         printf '  %s*** DRY RUN: nothing will be changed ***%s\n' "$C_YEL" "$C_RST"
     else
         printf '  Run log      : %s\n' "$RUN_LOG"
-        printf '  Stop cleanly : kill -USR1 %d  (finishes the current file)\n' "$$"
+        printf '  Stop now     : kill %d  (same as Ctrl+C: removes the half-written file)\n' "$$"
+    printf '  Stop cleanly : kill -USR1 %d  (finishes the current file)\n' "$$"
     fi
     rule
 }
@@ -2269,6 +2644,7 @@ on_interrupt() {
     trap '' INT TERM
     printf '\n'
     warn "Interrupted."
+    stop_encoder
     cleanup_current
     [ -n "$CUR_REL" ] && log "interrupted during $CUR_REL"
     [ "$STARTED" -ne 0 ] && print_summary
@@ -2281,6 +2657,7 @@ on_interrupt() {
 on_exit() {
     local rc=$?
     [ "$rc" -ne 0 ] || return 0
+    stop_encoder
     if [ "${#CUR_PARTS[@]}" -ne 0 ] || [ -n "$CLAIM_WIP" ] || [ -n "$MOVE_TO" ]; then
         warn "Stopped by an unexpected error (exit $rc) while working on $CUR_REL."
     fi
@@ -2296,6 +2673,134 @@ on_usr1() {
 # ===========================================================================
 # Main
 # ===========================================================================
+# ===========================================================================
+# Profile commands: --list-profiles, --show-profile, --edit-profile,
+# --remove-profile
+# ===========================================================================
+declare -A SNAPSHOT=() DEFAULTS=()
+take_snapshot() {
+    local k
+    SNAPSHOT=()
+    for k in "${SETTING_KEYS[@]}"; do SNAPSHOT[$k]=${!k}; done
+}
+restore_snapshot() {
+    local k
+    for k in "${SETTING_KEYS[@]}"; do printf -v "$k" '%s' "${SNAPSHOT[$k]}"; done
+}
+# The built-in defaults, kept so a profile loaded in the settings screen
+# starts from them and not from whatever was on screen
+capture_defaults() {
+    local k
+    for k in "${SETTING_KEYS[@]}"; do DEFAULTS[$k]=${!k}; done
+}
+restore_defaults() {
+    local k
+    for k in "${SETTING_KEYS[@]}"; do printf -v "$k" '%s' "${DEFAULTS[$k]}"; done
+}
+
+# The folder a profile scans. A subshell, so loading it changes nothing here.
+profile_input_dir() { ( load_config "$1" >/dev/null 2>&1; printf '%s' "$INPUT_DIR" ); }
+
+profile_names() {
+    local f
+    for f in "$CONFIG_DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        f=${f##*/}; printf '%s\n' "${f%.conf}"
+    done
+}
+
+key_to_flag() { local f=${1,,}; printf -- '--%s' "${f//_/-}"; }
+shown_value() { if [ -n "$1" ]; then printf '%s' "$1"; else printf '(empty)'; fi; }
+
+# Prints the settings that differ from the snapshot, as flags. Returns 1
+# when nothing changed.
+print_changes() {
+    local k n=0
+    for k in "${SETTING_KEYS[@]}"; do
+        [ "${SNAPSHOT[$k]}" = "${!k}" ] && continue
+        printf '  %-22s %s -> %s\n' "$(key_to_flag "$k")" "$(shown_value "${SNAPSHOT[$k]}")" "$(shown_value "${!k}")"
+        n=$(( n + 1 ))
+    done
+    [ "$n" -gt 0 ]
+}
+
+settings_changed() {
+    local k
+    for k in "${SETTING_KEYS[@]}"; do [ "${SNAPSHOT[$k]}" = "${!k}" ] || return 0; done
+    return 1
+}
+
+need_profile_file() {
+    local file
+    file=$(profile_path "$1")
+    [ -f "$file" ] || die "No profile named '$1' ($file). Make one with --save-profile $1, or see --list-profiles."
+    printf '%s' "$file"
+}
+
+list_profiles() {
+    local name dir n=0
+    printf 'Profiles in %s:\n' "$CONFIG_DIR"
+    while IFS= read -r name; do
+        dir=$(profile_input_dir "$(profile_path "$name")")
+        printf '  %-20s %s\n' "$name" "${dir:-(no input dir)}"
+        n=$(( n + 1 ))
+    done < <(profile_names)
+    if [ "$n" -eq 0 ]; then
+        printf '  (none yet. Make one with --save-profile NAME.)\n'
+    else
+        printf '"default" loads by itself when no --profile is given.\n'
+    fi
+}
+
+show_profile() {
+    local file k mark
+    file=$(need_profile_file "$1")
+    take_snapshot
+    load_config "$file"
+    normalize_settings
+    printf 'Profile %s (%s)\n' "$1" "$file"
+    for k in "${SETTING_KEYS[@]}"; do
+        mark=" "; [ "${SNAPSHOT[$k]}" = "${!k}" ] || mark="*"
+        printf ' %s %-22s %s\n' "$mark" "$(key_to_flag "$k")" "$(shown_value "${!k}")"
+    done
+    printf '* = differs from the built-in default\n'
+}
+
+remove_profile() {
+    local file
+    file=$(need_profile_file "$1")
+    if [ "$ASSUME_YES" -eq 0 ]; then
+        [ -t 0 ] || die "--remove-profile asks first, which needs a terminal. Add --yes to remove it without asking."
+        ask_yes_no "Remove profile '$1' ($file)?" N || { info "Kept."; return 0; }
+    fi
+    rm -f -- "$file" || die "Could not remove $file"
+    info "Removed profile '$1'."
+}
+
+# --edit-profile NAME. With setting flags: change those, save, exit. With
+# none: open the settings screen on the profile; Enter saves it back.
+edit_profile() {
+    local file name=$1 cli_count=${#CLI_SET[@]}
+    file=$(need_profile_file "$name")
+    PROFILE_NAME=$name; CONFIG_FILE=$file; EXPLICIT_PROFILE=1
+    load_config "$file"
+    normalize_settings
+    take_snapshot
+    if [ "$cli_count" -gt 0 ]; then
+        apply_cli_settings
+        normalize_settings
+        if ! print_changes; then info "No changes: '$name' already has those settings."; return 0; fi
+        if [ "$DRY_RUN" -ne 0 ]; then info "Dry run: '$name' was not saved."; return 0; fi
+        save_config "$file" || die "Could not write $file"
+        info "Saved profile '$name'."
+        return 0
+    fi
+    [ -t 0 ] || die "--edit-profile with no setting flags opens the settings screen, which needs a terminal. To change settings from a script, give them as flags: --edit-profile $name --quality 22"
+    detect_ffmpeg
+    EDIT_MODE=1
+    run_menu
+}
+
 main() {
     local missing=() cmd
     for cmd in awk sed grep find sort cut df wc tail md5sum date mkdir mv rm; do
@@ -2305,11 +2810,19 @@ main() {
 
     trap on_interrupt INT TERM HUP
     trap on_usr1 USR1
+    trap on_usr2 USR2
     trap on_exit EXIT
 
+    capture_defaults
     parse_args "$@"
     migrate_dir "$OLD_CONFIG_DIR" "$CONFIG_DIR"
     migrate_dir "$OLD_LOG_DIR" "$LOG_DIR"
+    case $PROFILE_ACTION in
+        list)   list_profiles; exit 0 ;;
+        show)   show_profile "$PROFILE_TARGET"; exit 0 ;;
+        remove) remove_profile "$PROFILE_TARGET"; exit 0 ;;
+        edit)   edit_profile "$PROFILE_TARGET"; exit 0 ;;
+    esac
     resolve_config
     normalize_settings
     detect_ffmpeg

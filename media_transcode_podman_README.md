@@ -103,8 +103,12 @@ Long options take a value either way, `--quality 22` or `--quality=22`. Short on
   8-bit plays everywhere. 10-bit bands less in dark scenes and gradients, at a small cost in size, and some older TVs and boxes can't play it. Default `8`.
 - `--lossless-audio WHAT`
   What to do with lossless tracks (TrueHD, DTS-HD MA, FLAC, ALAC, PCM). `keep` copies them untouched. `eac3`, `aac` or `opus` re-encode them to that codec. Lossy tracks (AC-3, DTS core, AAC) are always copied as they are. Lossless tracks on a UHD disc can be 3 to 6 GB each, so this is often the biggest size lever after the video. Default `keep`.
+- `--audio-languages LIST`
+  Keep only audio tracks in these languages, comma separated: `eng`, or `eng,fre` for two. Two-letter codes and names work too (`en`, `english`). Tracks with no language tag (or `und`) are always kept, since plenty of discs don't tag them. If no track is in a listed language, all audio is kept, so you never end up with a silent file or one random track. `""` keeps every track. Default `eng`. Extra dubs and commentaries add up: on a disc with 11 audio tracks this can save more than the video re-encode.
+- `--subtitle-languages LIST`
+  The same for subtitles, except that with no match the file gets no subtitles, apart from untagged ones. `""` keeps every track. Default `eng`.
 - `--give-up-at PCT`
-  If the new file reaches this percentage of the original's size while encoding, stop and keep the original. The file goes on a no-gain list so later runs skip it. `0` means never give up. Default `90`.
+  Stop and keep the original if the new file gets this big, as a percentage of the original's size. Two checks: the size is projected from progress at 10% and again at 25% of the way through, and the encode stops early if the projection reaches the limit; and ffmpeg is capped at the limit itself, for files that only grow later on. Either way the file goes on a no-gain list so later runs skip it. The projection needs at least a minute of encoded video, so files under about ten minutes only get the second check. `0` means never give up. Default `90`.
 
 ### HDR sources
 
@@ -160,6 +164,14 @@ This covers HDR10, HDR10+, HLG, Dolby Vision and BT.2020 SDR.
   Load a profile by name from `~/.config/media_transcode_podman/`, or any `.conf` file by path. `default.conf` loads by itself when no `--profile` is given.
 - `--save-profile NAME`
   Save the settings from this command line, after any profile it loaded, as profile NAME. Then carry on.
+- `--list-profiles`
+  List saved profiles and the folder each one scans.
+- `--show-profile NAME`
+  Print every setting in a profile as a flag, with `*` where it differs from the default.
+- `--edit-profile NAME`
+  Change a saved profile. With setting flags it changes those and saves. With none it opens the settings screen on the profile, and Enter saves. `-n` shows the changes without saving. Nothing gets encoded either way. See [Change one](#change-one).
+- `--remove-profile NAME`
+  Remove a profile. Asks first, unless `--yes` is given.
 - `-n`, `--dry-run`
   List what would be done and change nothing.
 - `-y`, `--yes`
@@ -205,7 +217,51 @@ Every setting gets written, defaults included, so the file always says exactly w
 
 ### Make one in the settings screen
 
-`media_transcode_podman` opens the screen. Change items by number, press `s`, and type a name. `media_transcode_podman -p movies` opens the screen with `movies` loaded, which is the easy way to edit one.
+`media_transcode_podman` opens the screen. Change items by number, press `s`, and type a name.
+
+The screen's bottom line has all the profile jobs:
+
+```
+  Profiles: l load   e edit   s save   r remove
+```
+
+- `l` lists your profiles, numbered, and loads the one you pick by number or name. It replaces everything on screen, flags you gave on the command line included, so Enter then runs exactly that profile.
+- `e` does the same, then opens it for editing. Enter saves it back and returns to the screen, and `q` returns without saving (asking first if you changed something).
+- `s` saves what's on screen under a name you type. It offers the current profile's name.
+- `r` removes a profile, after asking.
+
+### See what's saved
+
+```
+media_transcode_podman --list-profiles
+media_transcode_podman --show-profile movies
+```
+
+`--list-profiles` prints each profile and the folder it scans. `--show-profile` prints every setting in that profile as the flag you'd type, with `*` next to the ones that differ from the built-in default.
+
+### Change one
+
+From the command line, give the settings to change. It shows what changed, saves, and exits without running anything:
+
+```
+media_transcode_podman --edit-profile movies --quality 22 --skip-codecs hevc,av1
+```
+
+```
+  --skip-codecs          (empty) -> hevc,av1
+  --quality              20 -> 22
+Saved profile 'movies'.
+```
+
+Add `-n` to see the changes without saving them. Clearing a setting works with an empty value: `--edit-profile movies --temp-dir ""`.
+
+In the settings screen, give just the name:
+
+```
+media_transcode_podman --edit-profile movies
+```
+
+The screen opens on that profile, with `editing profile: movies` at the top. Change items by number, then press Enter to save back to `movies`. Nothing gets encoded. `q` quits without saving, and asks first if you changed something. It's the same editor as `e` in the settings screen, except it exits when you're done. If a setting would stop a run, for example a folder on a drive that isn't mounted right now, it's listed and you can save anyway.
 
 ### Base a new profile on an existing one
 
@@ -301,12 +357,17 @@ Two things cron needs that a terminal doesn't:
 - **The full path.** Cron's PATH is short, so use what `command -v media_transcode_podman` prints. That's `/usr/local/bin/...` for a system install, `~/.local/bin/...` for `funcupdate -u`.
 - **Lingering.** Rootless podman needs a user session, which cron doesn't have while you're logged out. Run `loginctl enable-linger "$USER"` once to fix that.
 
-List, rename or delete profiles with plain file commands:
+Remove one. It asks first, unless you add `--yes`:
 
 ```
-ls ~/.config/media_transcode_podman/
-mv ~/.config/media_transcode_podman/tv.conf ~/.config/media_transcode_podman/shows.conf
-rm ~/.config/media_transcode_podman/uhd_keep_hdr.conf
+media_transcode_podman --remove-profile uhd_keep_hdr
+```
+
+Rename one by copying it under the new name, then removing the old one:
+
+```
+media_transcode_podman -p tv --save-profile shows --dry-run --yes
+media_transcode_podman --remove-profile tv
 ```
 
 Make one the default by saving it as `default`. A plain `media_transcode_podman` then opens with it loaded:
@@ -335,7 +396,8 @@ Detach with Ctrl+b then d, come back with `tmux attach -t shrink`.
 ## During a run
 
 - Ctrl+C stops right away. The half-written file is deleted, and an original in the in-progress folder is put back.
-- `kill -USR1 <pid>` finishes the current file, then stops. The pid is in the header, next to "Stop cleanly".
+- `kill <pid>` does the same as Ctrl+C, from another terminal or a script. It takes a few seconds, while ffmpeg closes the file. The pid is in the header, next to "Stop now".
+- `kill -USR1 <pid>` finishes the current file, then stops. Same pid, shown next to "Stop cleanly".
 - Run the same command again to carry on. Finished files are skipped.
 
 ## Files it creates

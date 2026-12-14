@@ -315,7 +315,7 @@ The icon for the menu entry is also copied from inside a sandbox that only sees 
 
 ### Tests
 
-`bash tests/appimage_contain_test.sh` tests it without touching your real home folder or container list. The first half checks the ELF reading, names, settings, the folder-safety check and the settings file. The second half builds a fake AppImage and runs it in real sandboxes, then checks what it could see: the rest of your home, shares, environment, network, machine-id and D-Bus. That half needs `bwrap`, `mksquashfs` and `unsquashfs` (and `dbus-daemon`, `dbus-send` and `xdg-dbus-proxy` for the D-Bus part), and skips itself without them. GitHub Actions runs shellcheck on every script and runs these tests on every push to main and every pull request.
+`bash tests/appimage_contain_test.sh` tests it without touching your real home folder or container list. The first half checks the ELF reading, names, settings, the folder-safety check and the settings file. The second half builds a fake AppImage and runs it in real sandboxes, then checks what it could see: the rest of your home, shares, environment, network, machine-id and D-Bus. That half needs `bwrap`, `mksquashfs` and `unsquashfs` (and `dbus-daemon`, `dbus-send` and `xdg-dbus-proxy` for the D-Bus part), and skips itself without them. GitHub Actions runs shellcheck on every script and runs these tests on every push to main and every pull request, along with `tests/media_transcode_test.sh`, which encodes small generated clips with both media_transcode scripts.
 
 ## Included shell config (`zshrc` / `bashrc`)
 

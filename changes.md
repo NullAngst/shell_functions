@@ -1,5 +1,22 @@
 # Changes
 
+2026.12.13 - New features
+
+* media_transcode, media_transcode_podman 13: profiles can be listed, shown, edited and deleted from the script
+* `--list-profiles` prints each profile and the folder it scans
+* `--show-profile NAME` prints every setting in a profile as a flag, with `*` where it differs from the default
+* `--edit-profile NAME --quality 22 ...` changes those settings in the profile, prints what changed, and saves. `-n` shows the changes without saving
+* `--edit-profile NAME` on its own opens the settings screen on that profile. Enter saves back to it without starting a run, and `q` asks before throwing away changes. Settings that would stop a run are listed, and saving anyway is allowed
+* `--remove-profile NAME` removes a profile, asking first unless `--yes` is given
+* The settings screen gets a profiles line: `l` load, `e` edit, `s` save, `r` remove. `l` and `e` list the profiles numbered and take a number or a name. Loading starts from the defaults, so the screen then shows exactly that profile. `e` edits in place: Enter saves and returns to the screen, `q` returns without saving
+* media_transcode_podman_README.md: how to see, change, rename and remove profiles, from the command line and from the settings screen
+* `--audio-languages` and `--subtitle-languages` (settings screen item 10, "Languages"): keep only tracks in the listed languages. Default `eng` for both. Untagged and `und` tracks are always kept. If no audio track is in a listed language, all audio is kept. `en`, `eng` and `english` all match, as do the bibliographic and terminology codes (`ger`/`deu`). The plan line says what was left out, like `Audio : 2 copied, 9 left out (fre,ger,ita)`. Items 10 to 16 move to 11 to 17
+* Early give-up: at 10% and 25% of the way through, the final size is projected from progress. If it reaches `--give-up-at`, the encode stops, the original is kept, and the file goes on the no-gain list. Before, a file only stopped when it actually reached the limit, which for a file on track for 40 GiB from 15 GiB meant about a third of the encode
+* `kill <pid>` now stops a run within seconds, like Ctrl+C. Encodes run in the background with the progress meter on a FIFO, so signals reach the script's handlers at once instead of after the whole file (99 seconds against 6 in testing). The header shows the command next to "Stop now"
+* `tests/media_transcode_test.sh`: 48 checks with real encodes on generated clips, for both scripts (the podman one through a stand-in podman that refuses unmounted paths): languages, early give-up, HDR tags, kill, profile commands, old flags, dry runs. CI installs ffmpeg and runs it
+
+Reasons for changes: changing one setting in a profile meant reloading it, saving it again under the same name with a dry run, or editing the .conf file by hand, and none of it showed what had changed. Blu-ray rips carried up to 11 audio and 17 subtitle tracks, most of them not wanted. A 4K AV1 file ran for about half an hour before the size check stopped it. A plain kill waited for the current movie to finish. And until now nothing tested media_transcode beyond shellcheck.
+
 2026.12.12 - Bug fixes
 
 * media_transcode, media_transcode_podman: GPU decode works again with ffmpeg 7.1 and newer. Those versions treat `-colorspace` and `-color_range` as something the filter chain must deliver. With frames still on the GPU after scale_vaapi or scale_cuda, ffmpeg inserted a converter that can't run there ("Impossible to convert between the formats supported by the filter 'Parsed_scale_vaapi_0' and the filter 'auto_scale_0'"), so every file fell back to CPU decode. The filter chain now ends with `setparams` carrying the same values, which declares them without converting
