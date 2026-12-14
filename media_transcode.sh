@@ -31,7 +31,7 @@ fi
 # ===========================================================================
 SETTING_KEYS=(
     INPUT_DIR LARGER_THAN SKIP_CODECS EXTENSIONS ORDER
-    ENCODER QUALITY MAX_HEIGHT BIT_DEPTH LOSSLESS_AUDIO GIVE_UP_AT
+    ENCODER QUALITY MAX_HEIGHT BIT_DEPTH LOSSLESS_AUDIO AUDIO_LANGUAGES SUBTITLE_LANGUAGES GIVE_UP_AT
     HDR TONEMAP_BACKEND TONEMAP_CURVE
     ORIGINALS ARCHIVE_DIR OUTPUT_DIR OUTPUT_SUFFIX TEMP_DIR IN_PROGRESS_DIR
     X265_PRESET X265_PARAMS NVENC_PRESET VAAPI_DEVICE GPU_DECODE NICE
@@ -46,6 +46,8 @@ QUALITY="15"
 MAX_HEIGHT="720"
 BIT_DEPTH="8"
 LOSSLESS_AUDIO="keep"
+AUDIO_LANGUAGES="eng"
+SUBTITLE_LANGUAGES="eng"
 GIVE_UP_AT="90"
 HDR="tonemap"
 TONEMAP_BACKEND="auto"
@@ -309,8 +311,17 @@ How to encode
       --lossless-audio WHAT   keep, eac3, aac or opus. Re-encodes TrueHD, DTS-HD MA, FLAC, ALAC
                               and PCM tracks to that codec. Lossy tracks are always copied.
                               Default $LOSSLESS_AUDIO
+      --audio-languages LIST  Keep only audio tracks in these languages, comma separated,
+                              like eng or eng,fre. Tracks with no language tag are always
+                              kept, and if no track is in a listed language, all audio is
+                              kept. "" keeps every track. Default $AUDIO_LANGUAGES
+      --subtitle-languages LIST
+                              The same for subtitles, except that with no match there are
+                              no subtitles. "" keeps every track. Default $SUBTITLE_LANGUAGES
       --give-up-at PCT        Stop encoding a file and keep the original once the new file
-                              reaches PCT% of the original's size. 0 = never. Default $GIVE_UP_AT
+                              reaches PCT% of the original's size, or once it's on track to:
+                              the size is projected at 10% and 25% of the way through.
+                              0 = never. Default $GIVE_UP_AT
 
 HDR sources (HDR10, HDR10+, HLG, Dolby Vision, BT.2020)
       --hdr WHAT              tonemap: convert them to SDR BT.709
@@ -382,6 +393,7 @@ Long options also take --option=value. Short ones can be grouped, like -ny.
 During a run
   Ctrl+C                      Stop now. The half-written file is deleted and an original in
                               the in-progress dir is put back.
+  kill <pid>                  Stop now, same as Ctrl+C.
   kill -USR1 <pid>            Finish the current file, then stop.
 
 Files it creates
@@ -702,6 +714,15 @@ canon_dir_var() {
     printf -v "$var" '%s' "$v"
 }
 
+# "ENG, fre," becomes "eng,fre"
+norm_lang_list() {
+    local l=${1,,}
+    l=${l//[[:space:]]/}
+    while [[ $l == *,,* ]]; do l=${l//,,/,}; done
+    l=${l#,}; l=${l%,}
+    printf '%s' "$l"
+}
+
 normalize_settings() {
     local d c out="" exts=() codecs=()
     ENCODER=${ENCODER,,}
@@ -733,6 +754,8 @@ normalize_settings() {
     read -r -a exts <<< "$EXTENSIONS" || true
     EXTENSIONS="${exts[*]}"
     MAX_HEIGHT=${MAX_HEIGHT%[pP]}
+    AUDIO_LANGUAGES=$(norm_lang_list "$AUDIO_LANGUAGES")
+    SUBTITLE_LANGUAGES=$(norm_lang_list "$SUBTITLE_LANGUAGES")
     GIVE_UP_AT=${GIVE_UP_AT%\%}
     for d in INPUT_DIR ARCHIVE_DIR OUTPUT_DIR TEMP_DIR IN_PROGRESS_DIR; do canon_dir_var "$d"; done
     # An output dir equal to the input dir is the same as "next to the original"
@@ -779,6 +802,8 @@ validate_settings() {
         *) verr "Lossless audio (--lossless-audio): keep, eac3, aac or opus." ;;
     esac
     is_int_range "$GIVE_UP_AT" 0 100 || verr "Give up at (--give-up-at): a percentage from 0 to 100."
+    [[ $AUDIO_LANGUAGES =~ ^[a-z,-]*$ ]] || verr "Languages (--audio-languages): language codes separated by commas, like eng or eng,fre."
+    [[ $SUBTITLE_LANGUAGES =~ ^[a-z,-]*$ ]] || verr "Languages (--subtitle-languages): language codes separated by commas, like eng."
 
     case $ORIGINALS in
         archive)
@@ -915,9 +940,17 @@ desc_order() {
     esac
 }
 
+desc_languages() {
+    if [ -z "$AUDIO_LANGUAGES" ] && [ -z "$SUBTITLE_LANGUAGES" ]; then
+        printf 'all tracks kept'
+    else
+        printf 'audio %s, subtitles %s' "${AUDIO_LANGUAGES:-all}" "${SUBTITLE_LANGUAGES:-all}"
+    fi
+}
+
 desc_audio() {
     if [ "$LOSSLESS_AUDIO" = keep ]; then
-        printf 'keep, every audio track is copied as is'
+        printf 'keep, lossless tracks are copied as is'
     else
         printf 're-encode lossless tracks to %s, copy the rest' "${LOSSLESS_AUDIO^^}"
     fi
@@ -925,7 +958,7 @@ desc_audio() {
 
 desc_give_up() {
     if is_int_range "$GIVE_UP_AT" 1 100; then
-        printf '%s%%, keep the original if the new file gets that big' "$GIVE_UP_AT"
+        printf '%s%%, keep the original if the new file gets, or is on track to get, that big' "$GIVE_UP_AT"
     else
         printf 'never, always finish the encode'
     fi
@@ -984,22 +1017,23 @@ draw_menu() {
     menu_item 7  "Max height"      "$(desc_height)"
     menu_item 8  "Bit depth"       "${BIT_DEPTH}-bit"
     menu_item 9  "Lossless audio"  "$(desc_audio)"
-    menu_item 10 "Give up at"      "$(desc_give_up)"
-    menu_item 11 "HDR"             "$(desc_hdr)"
+    menu_item 10 "Languages"       "$(desc_languages)"
+    menu_item 11 "Give up at"      "$(desc_give_up)"
+    menu_item 12 "HDR"             "$(desc_hdr)"
     menu_head "Where files go"
-    menu_item 12 "Output"          "$(desc_output)"
-    menu_item 13 "Originals"       "$(desc_originals)"
-    menu_item 14 "Temp dir"        "$(opt_or_none "$TEMP_DIR" "none, encode straight into the output folder")"
-    menu_item 15 "In-progress dir" "$(opt_or_none "$IN_PROGRESS_DIR" "none, originals stay put while encoding")"
-    menu_item 16 "Advanced"        "presets, x265 params, GPU decode $GPU_DECODE, nice $NICE, extensions"
+    menu_item 13 "Output"          "$(desc_output)"
+    menu_item 14 "Originals"       "$(desc_originals)"
+    menu_item 15 "Temp dir"        "$(opt_or_none "$TEMP_DIR" "none, encode straight into the output folder")"
+    menu_item 16 "In-progress dir" "$(opt_or_none "$IN_PROGRESS_DIR" "none, originals stay put while encoding")"
+    menu_item 17 "Advanced"        "presets, x265 params, GPU decode $GPU_DECODE, nice $NICE, extensions"
     rule
     if [ "$EDIT_MODE" -ne 0 ]; then
         local leave="quit"; [ "$EDIT_MODE" -eq 2 ] && leave="back"
-        printf '  %sEnter%s save to %s   %s1-16%s change   %sq%s %s without saving\n' \
+        printf '  %sEnter%s save to %s   %s1-17%s change   %sq%s %s without saving\n' \
             "$C_BLD" "$C_RST" "$PROFILE_NAME" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$leave"
         printf '  %ss%s save as another name\n' "$C_BLD" "$C_RST"
     else
-        printf '  %sEnter%s start   %s1-16%s change   %sn%s dry run: %s   %sq%s quit\n' \
+        printf '  %sEnter%s start   %s1-17%s change   %sn%s dry run: %s   %sq%s quit\n' \
             "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry" "$C_BLD" "$C_RST"
         printf '  Profiles: %sl%s load   %se%s edit   %ss%s save   %sr%s remove\n' \
             "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST"
@@ -1078,21 +1112,33 @@ edit_item() {
         6)  prompt_int "$(quality_label), 0-51 (lower = better quality, bigger file)" "$QUALITY" 0 51 && QUALITY=$REPLY_VAL ;;
         7)  prompt_int "Downscale anything taller than this, e.g. 720 or 1080 (0 = keep resolution)" "$MAX_HEIGHT" 0 8640 && MAX_HEIGHT=$REPLY_VAL ;;
         8)  prompt_choice "Bit depth" "$BIT_DEPTH" 8 10 && BIT_DEPTH=$REPLY_VAL ;;
+        10) printf '%s\n' "    Comma-separated codes like eng or eng,fre. Tracks with no language tag are always kept."
+            printf '%s\n' "    If no audio track is in a listed language, all audio is kept. Empty keeps every track."
+            while prompt_text "Audio languages to keep" "$AUDIO_LANGUAGES"; do
+                REPLY_VAL=$(norm_lang_list "$REPLY_VAL")
+                [[ $REPLY_VAL =~ ^[a-z,-]*$ ]] && { AUDIO_LANGUAGES=$REPLY_VAL; break; }
+                printf '%s\n' "  Use codes separated by commas, like eng or eng,fre."
+            done
+            while prompt_text "Subtitle languages to keep" "$SUBTITLE_LANGUAGES"; do
+                REPLY_VAL=$(norm_lang_list "$REPLY_VAL")
+                [[ $REPLY_VAL =~ ^[a-z,-]*$ ]] && { SUBTITLE_LANGUAGES=$REPLY_VAL; break; }
+                printf '%s\n' "  Use codes separated by commas, like eng."
+            done ;;
         9)  printf '%s\n' "    Lossless tracks are TrueHD, DTS-HD MA, FLAC, ALAC and PCM. Lossy tracks are always copied."
             printf '%s\n' "    keep: copy them too   eac3: widest device support (max 5.1)   aac: plays anywhere   opus: smallest"
             prompt_choice "Lossless audio" "$LOSSLESS_AUDIO" keep eac3 aac opus && LOSSLESS_AUDIO=$REPLY_VAL ;;
-        10) prompt_int "Give up and keep the original when the new file reaches this % of its size (0 = never)" "$GIVE_UP_AT" 0 100 && GIVE_UP_AT=$REPLY_VAL ;;
-        11) edit_hdr ;;
-        12) prompt_dir "Output dir, subfolders mirrored (empty = next to the original)" "$OUTPUT_DIR" 1 && OUTPUT_DIR=$REPLY_VAL
+        11) prompt_int "Give up and keep the original when the new file reaches this % of its size (0 = never)" "$GIVE_UP_AT" 0 100 && GIVE_UP_AT=$REPLY_VAL ;;
+        12) edit_hdr ;;
+        13) prompt_dir "Output dir, subfolders mirrored (empty = next to the original)" "$OUTPUT_DIR" 1 && OUTPUT_DIR=$REPLY_VAL
             while prompt_text "Output suffix, added to new file names (may be empty)" "$OUTPUT_SUFFIX"; do
                 [[ $REPLY_VAL =~ ^[A-Za-z0-9._\ -]*$ ]] && { OUTPUT_SUFFIX=$REPLY_VAL; break; }
                 printf '%s\n' "  Letters, digits, space, '.', '_' and '-' only."
             done ;;
-        13) prompt_choice "Once a new file checks out, its original is" "$ORIGINALS" keep archive delete && ORIGINALS=$REPLY_VAL
+        14) prompt_choice "Once a new file checks out, its original is" "$ORIGINALS" keep archive delete && ORIGINALS=$REPLY_VAL
             [ "$ORIGINALS" = archive ] && prompt_dir "Archive dir, subfolders mirrored" "$ARCHIVE_DIR" && ARCHIVE_DIR=$REPLY_VAL ;;
-        14) prompt_dir "Temp dir, new files are written here while encoding (empty = none)" "$TEMP_DIR" 1 && TEMP_DIR=$REPLY_VAL ;;
-        15) prompt_dir "In-progress dir, originals wait here while encoding (empty = none)" "$IN_PROGRESS_DIR" 1 && IN_PROGRESS_DIR=$REPLY_VAL ;;
-        16) edit_advanced ;;
+        15) prompt_dir "Temp dir, new files are written here while encoding (empty = none)" "$TEMP_DIR" 1 && TEMP_DIR=$REPLY_VAL ;;
+        16) prompt_dir "In-progress dir, originals wait here while encoding (empty = none)" "$IN_PROGRESS_DIR" 1 && IN_PROGRESS_DIR=$REPLY_VAL ;;
+        17) edit_advanced ;;
         *)  MENU_MSG="No item $1." ;;
     esac
     normalize_settings
@@ -1639,11 +1685,83 @@ join_parts() {
     printf '%s' "${out:-none}"
 }
 
+# "fre,ger,fre" becomes "fre,ger"
+uniq_join() {
+    local x joined="" seen_csv=","
+    for x in "$@"; do
+        case $seen_csv in *",$x,"*) continue ;; esac
+        seen_csv+="$x,"; joined+="${joined:+,}$x"
+    done
+    printf '%s' "$joined"
+}
+
 is_lossless_audio() {
     case $1 in
         truehd|mlp|flac|alac|ape|wavpack|tta|pcm_*) return 0 ;;
         dts) [[ $2 == *"HD MA"* ]] && return 0 ;;
     esac
+    return 1
+}
+
+# One code per language, so "en", "eng" and "english" match each other.
+# Covers the usual two-letter, bibliographic and terminology codes.
+lang_canon() {
+    local l=${1,,}
+    l=${l%%-*}; l=${l%%_*}
+    case $l in
+        en|eng|english)        l=eng ;;
+        ja|jpn|japanese)       l=jpn ;;
+        de|ger|deu|german)     l=ger ;;
+        fr|fre|fra|french)     l=fre ;;
+        es|spa|spanish)        l=spa ;;
+        it|ita|italian)        l=ita ;;
+        zh|chi|zho|chinese)    l=chi ;;
+        ko|kor|korean)         l=kor ;;
+        ru|rus|russian)        l=rus ;;
+        pt|por|portuguese)     l=por ;;
+        nl|dut|nld|dutch)      l=dut ;;
+        sv|swe|swedish)        l=swe ;;
+        no|nor|nob|nno|norwegian) l=nor ;;
+        da|dan|danish)         l=dan ;;
+        fi|fin|finnish)        l=fin ;;
+        pl|pol|polish)         l=pol ;;
+        cs|cze|ces|czech)      l=cze ;;
+        hu|hun|hungarian)      l=hun ;;
+        el|gre|ell|greek)      l=gre ;;
+        tr|tur|turkish)        l=tur ;;
+        ar|ara|arabic)         l=ara ;;
+        he|heb|hebrew)         l=heb ;;
+        hi|hin|hindi)          l=hin ;;
+        th|tha|thai)           l=tha ;;
+        uk|ukr|ukrainian)      l=ukr ;;
+        ro|rum|ron|romanian)   l=rum ;;
+    esac
+    printf '%s' "$l"
+}
+
+# 0 when a track's language tag is on the list. Untagged tracks are not.
+lang_listed() {
+    local lang w langs=()
+    lang=$(lang_canon "$1")
+    [ -n "$lang" ] || return 1
+    IFS=, read -r -a langs <<< "$2" || true
+    for w in "${langs[@]}"; do
+        [ "$(lang_canon "$w")" = "$lang" ] && return 0
+    done
+    return 1
+}
+
+# 0 when a track should be kept: no list, no language tag, a tag that says
+# "unknown", or a language on the list
+lang_wanted() {
+    local lang w langs=()
+    [ -n "$2" ] || return 0
+    lang=$(lang_canon "$1")
+    case $lang in ""|und|unk|unknown|mul|mis|zxx) return 0 ;; esac
+    IFS=, read -r -a langs <<< "$2" || true
+    for w in "${langs[@]}"; do
+        [ "$(lang_canon "$w")" = "$lang" ] && return 0
+    done
     return 1
 }
 
@@ -1653,12 +1771,32 @@ is_lossless_audio() {
 MAP_ARGS=(); PLAN_AUDIO=""; PLAN_SUBS=""
 build_stream_args() {
     local i=0 oi=1 idx type codec ch br a_copy=0 a_enc=0 s_copy=0 s_conv=0 att=0
-    local enc_from=() dropped=()
+    local enc_from=() dropped=() lang a_left=() s_left=() a_list=$AUDIO_LANGUAGES a_all=0 a_kept=0
     MAP_ARGS=()
+    # When no audio track is in a listed language, keep all the audio rather
+    # than leave the file silent or with only whatever happened to be untagged
+    if [ -n "$a_list" ]; then
+        while [ -n "${P[streams.stream.$i.index]:-}" ]; do
+            if [ "${P[streams.stream.$i.codec_type]:-}" = audio ]; then
+                a_all=$(( a_all + 1 ))
+                lang_listed "${P[streams.stream.$i.tags.language]:-}" "$a_list" && a_kept=$(( a_kept + 1 ))
+            fi
+            i=$(( i + 1 ))
+        done
+        i=0
+        if [ "$a_all" -gt 0 ] && [ "$a_kept" -eq 0 ]; then a_list=""; a_left=("none in $AUDIO_LANGUAGES, so all kept"); fi
+    fi
     while [ -n "${P[streams.stream.$i.index]:-}" ]; do
         idx=${P[streams.stream.$i.index]}
         type=${P[streams.stream.$i.codec_type]:-}
         codec=${P[streams.stream.$i.codec_name]:-unknown}
+        lang=${P[streams.stream.$i.tags.language]:-}
+        if [ "$type" = audio ] && ! lang_wanted "$lang" "$a_list"; then
+            a_left+=("$lang"); i=$(( i + 1 )); continue
+        fi
+        if [ "$type" = subtitle ] && ! lang_wanted "$lang" "$SUBTITLE_LANGUAGES"; then
+            s_left+=("$lang"); i=$(( i + 1 )); continue
+        fi
         case $type in
             audio)
                 MAP_ARGS+=(-map "0:$idx")
@@ -1701,10 +1839,16 @@ build_stream_args() {
     local parts=()
     [ "$a_copy" -ne 0 ] && parts+=("$a_copy copied")
     [ "$a_enc" -ne 0 ]  && parts+=("$a_enc re-encoded to ${LOSSLESS_AUDIO^^} ($(IFS=,; printf '%s' "${enc_from[*]}"))")
+    if [ -z "$a_list" ] && [ "${#a_left[@]}" -ne 0 ]; then
+        parts+=("${a_left[0]}")
+    elif [ "${#a_left[@]}" -ne 0 ]; then
+        parts+=("${#a_left[@]} left out ($(uniq_join "${a_left[@]}"))")
+    fi
     PLAN_AUDIO=$(join_parts "${parts[@]}")
     parts=()
     [ "$s_copy" -ne 0 ] && parts+=("$s_copy copied")
     [ "$s_conv" -ne 0 ] && parts+=("$s_conv converted to SRT")
+    [ "${#s_left[@]}" -ne 0 ] && parts+=("${#s_left[@]} left out ($(uniq_join "${s_left[@]}"))")
     [ "${#dropped[@]}" -ne 0 ] && parts+=("${#dropped[@]} dropped ($(IFS=,; printf '%s' "${dropped[*]}"): not supported in MKV)")
     [ "$att" -ne 0 ]    && parts+=("$att attachment(s)/fonts kept")
     PLAN_SUBS=$(join_parts "${parts[@]}")
@@ -1754,9 +1898,66 @@ color_tag_vf() {
 # ===========================================================================
 # Progress display (reads ffmpeg -progress output on stdin)
 # ===========================================================================
+# Runs one ffmpeg command in the background with the progress meter reading
+# a FIFO, and waits for it. In the background, a signal reaches our traps at
+# once; in the foreground bash would hold it until ffmpeg finished the whole
+# file. Arguments: ffmpeg log, give-up size in bytes, then the command.
+# Sets ENC_RC to ffmpeg's exit status.
+ENC_PID=""; ENC_RC=0; EARLY_STOP=0; ENC_DIR=""
+run_encode() {
+    local log=$1 limit=$2 fifo pm_pid
+    shift 2
+    ENC_DIR=$(mktemp -d "${TMPDIR:-/tmp}/media_transcode.XXXXXX") || die "Could not make a temp dir."
+    fifo="$ENC_DIR/progress"
+    mkfifo -- "$fifo" || die "Could not make a FIFO in $ENC_DIR."
+    progress_meter "$PR_DUR_US" "$limit" < "$fifo" &
+    pm_pid=$!
+    "$@" 2>>"$log" > "$fifo" &
+    ENC_PID=$!
+    # wait returns early (over 128) whenever a trap runs; keep waiting until
+    # ffmpeg itself has exited
+    ENC_RC=0
+    wait "$ENC_PID" || ENC_RC=$?
+    while [ "$ENC_RC" -gt 128 ] && kill -0 "$ENC_PID" 2>/dev/null; do
+        ENC_RC=0
+        wait "$ENC_PID" || ENC_RC=$?
+    done
+    ENC_PID=""
+    wait "$pm_pid" 2>/dev/null || true
+    rm -rf -- "$ENC_DIR"; ENC_DIR=""
+}
+
+# Ask a running encode to stop, the way Ctrl+C does: ffmpeg closes the file
+# and exits, and podman passes the signal on to it. Waits up to 30 seconds.
+stop_encoder() {
+    local n=0
+    if [ -z "$ENC_PID" ]; then
+        [ -z "$ENC_DIR" ] || rm -rf -- "$ENC_DIR"
+        ENC_DIR=""
+        return 0
+    fi
+    kill -TERM "$ENC_PID" 2>/dev/null || true
+    while kill -0 "$ENC_PID" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$(( n + 1 )); done
+    if kill -0 "$ENC_PID" 2>/dev/null; then kill -KILL "$ENC_PID" 2>/dev/null || true; fi
+    wait "$ENC_PID" 2>/dev/null || true
+    ENC_PID=""
+    [ -z "$ENC_DIR" ] || rm -rf -- "$ENC_DIR"
+    ENC_DIR=""
+}
+
+# The progress meter's signal that the file won't shrink enough
+# shellcheck disable=SC2317,SC2329  # invoked via trap
+on_usr2() {
+    EARLY_STOP=1
+    [ -z "$ENC_PID" ] || kill -TERM "$ENC_PID" 2>/dev/null || true
+}
+
+# Arguments: duration in microseconds, and the give-up size in bytes (0 =
+# none). At 10% and 25% of the way through it projects the final size, and
+# if that reaches the give-up size it tells the script with SIGUSR2.
 progress_meter() {
-    local dur_us=${1:-0} key val out_us=0 speed="" size=0 sp=0 pm=0 bucket=-1
-    local tty=0 eta est line
+    local dur_us=${1:-0} limit=${2:-0} key val out_us=0 speed="" size=0 sp=0 pm=0 bucket=-1
+    local tty=0 eta est line checked=0 cp
     [ -t 1 ] && tty=1
     while IFS='=' read -r key val; do
         case $key in
@@ -1785,6 +1986,21 @@ progress_meter() {
                     est=$(( size * 1000 / pm ))
                     line+="  ~$(fmt_size "$est") final"
                 fi
+                # Check once at 10% and once at 25%, with at least a minute in
+                for cp in 100 250; do
+                    if [ "$limit" -gt 0 ] && [ "$checked" -lt "$cp" ] && [ "$pm" -ge "$cp" ] \
+                       && [ "$out_us" -ge 60000000 ] && [ "$size" -gt 0 ]; then
+                        checked=$cp
+                        est=$(( size * 1000 / pm ))
+                        if [ "$est" -ge "$limit" ]; then
+                            [ "$tty" -ne 0 ] && printf '\r\e[K%s\n' "$line"
+                            printf '  At %d%% it is on track for about %s, past the give-up size of %s. Stopping.\n' \
+                                $(( cp / 10 )) "$(fmt_size "$est")" "$(fmt_size "$limit")"
+                            kill -USR2 "$$" 2>/dev/null || true
+                            tty=0; limit=0; dur_us=0
+                        fi
+                    fi
+                done
                 if [ "$tty" -ne 0 ]; then
                     printf '\r\e[K%s' "$line"
                 elif [ "$dur_us" -gt 0 ] && [ "$(( pm / 100 ))" -gt "$bucket" ]; then
@@ -2151,12 +2367,9 @@ process_one() {
               -f matroska "$encode_path" )
         info "  Encoding with $(attempt_label "$attempt")"
         { printf '### attempt %d (%s)\n### ' "$n_att" "$attempt"; printf '%q ' "${cmd[@]}"; printf '\n'; } >> "$ff_log"
-        # rc is ffmpeg's own exit status, not the progress reader's
-        if "${cmd[@]}" 2>>"$ff_log" | progress_meter "$PR_DUR_US"; then
-            rc=0
-        else
-            rc=${PIPESTATUS[0]}
-        fi
+        run_encode "$ff_log" "$limit" "${cmd[@]}"
+        rc=$ENC_RC
+        [ "$EARLY_STOP" -ne 0 ] && break
         # ffmpeg catches Ctrl+C / SIGTERM and exits normally with 255. Bash then
         # assumes the child dealt with the signal and does not run our trap,
         # so treat that exit as an interrupt ourselves. grep reads a process
@@ -2174,6 +2387,16 @@ process_one() {
         fi
     done
     local elapsed=$(( SECONDS - t0 ))
+
+    if [ "$EARLY_STOP" -ne 0 ]; then
+        EARLY_STOP=0
+        rm -f -- "${CUR_PARTS[@]}"; CUR_PARTS=()
+        return_claim
+        printf '%s\t%s\n' "$size" "$rel" >> "$NOGAIN_LIST"
+        rm -f -- "$ff_log"
+        mark nogain "on track to pass ${GIVE_UP_AT}% of the source size, stopped early after $(fmt_hms "$elapsed"), original kept (will be skipped next time)"
+        return
+    fi
 
     if [ "$rc" -ne 0 ]; then
         rm -f -- "${CUR_PARTS[@]}"; CUR_PARTS=()
@@ -2370,7 +2593,8 @@ print_header() {
         printf '  %s*** DRY RUN: nothing will be changed ***%s\n' "$C_YEL" "$C_RST"
     else
         printf '  Run log      : %s\n' "$RUN_LOG"
-        printf '  Stop cleanly : kill -USR1 %d  (finishes the current file)\n' "$$"
+        printf '  Stop now     : kill %d  (same as Ctrl+C: removes the half-written file)\n' "$$"
+    printf '  Stop cleanly : kill -USR1 %d  (finishes the current file)\n' "$$"
     fi
     rule
 }
@@ -2420,6 +2644,7 @@ on_interrupt() {
     trap '' INT TERM
     printf '\n'
     warn "Interrupted."
+    stop_encoder
     cleanup_current
     [ -n "$CUR_REL" ] && log "interrupted during $CUR_REL"
     [ "$STARTED" -ne 0 ] && print_summary
@@ -2432,6 +2657,7 @@ on_interrupt() {
 on_exit() {
     local rc=$?
     [ "$rc" -ne 0 ] || return 0
+    stop_encoder
     if [ "${#CUR_PARTS[@]}" -ne 0 ] || [ -n "$CLAIM_WIP" ] || [ -n "$MOVE_TO" ]; then
         warn "Stopped by an unexpected error (exit $rc) while working on $CUR_REL."
     fi
@@ -2584,6 +2810,7 @@ main() {
 
     trap on_interrupt INT TERM HUP
     trap on_usr1 USR1
+    trap on_usr2 USR2
     trap on_exit EXIT
 
     capture_defaults

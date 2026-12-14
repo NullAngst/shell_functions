@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+#
+# Tests for media_transcode.sh and media_transcode_podman.sh.
+#
+# Makes small test clips with ffmpeg and runs real encodes on them (libx265,
+# ultrafast), so it needs ffmpeg and ffprobe with libx265. Without them it's
+# skipped, unless MT_REQUIRE=1 (CI sets that).
+#
+# The podman variant runs through a stand-in "podman" that runs the local
+# ffmpeg instead of a container, and refuses any path that wasn't mounted,
+# the way a real container couldn't see it. So this checks the variant's
+# plumbing, not the image or a GPU.
+#
+# Nothing here touches your real home folder: HOME points into a temp folder.
+# Takes about a minute.
+#
+# Run it from anywhere: bash tests/media_transcode_test.sh
+
+set -euo pipefail
+
+here="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+base="$here/../media_transcode.sh"
+podv="$here/../media_transcode_podman.sh"
+[ -f "$base" ] && [ -f "$podv" ] || { printf 'media_transcode scripts not found next to tests/\n' >&2; exit 1; }
+
+# The list goes into a variable first: grep -q would stop reading early, and
+# with pipefail ffmpeg's SIGPIPE would count as a failure
+encoders=""
+if command -v ffmpeg >/dev/null 2>&1; then encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null || true); fi
+if ! command -v ffprobe >/dev/null 2>&1 || [[ $encoders != *libx265* ]]; then
+    if [ "${MT_REQUIRE:-0}" = 1 ]; then
+        printf 'ffmpeg with libx265 is required (MT_REQUIRE=1)\n' >&2
+        exit 1
+    fi
+    printf 'skipped: needs ffmpeg and ffprobe with libx265\n'
+    exit 0
+fi
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/mt_test.XXXXXX")"
+work="$(cd -- "$work" && pwd -P)"
+finish() { rm -rf -- "$work"; }
+trap finish EXIT
+
+export HOME="$work/home"
+unset XDG_CONFIG_HOME XDG_STATE_HOME
+mkdir -p -- "$HOME"
+
+pass=0
+failed=0
+ok()  { pass=$((pass + 1)); printf 'ok    %s\n' "$1"; }
+bad() { failed=$((failed + 1)); printf 'FAIL  %s\n' "$1" >&2; }
+
+# same DESC GOT WANT
+same() {
+    if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got \"$2\", wanted \"$3\""; fi
+}
+# passes DESC CMD...: CMD has to succeed
+passes() {
+    local d="$1"; shift
+    if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi
+}
+# fails DESC CMD...: CMD has to fail
+fails() {
+    local d="$1"; shift
+    if "$@" >/dev/null 2>&1; then bad "$d (it succeeded)"; else ok "$d"; fi
+}
+# streams FILE TYPE: how many streams of that type (a, s, v)
+streams() {
+    ffprobe -v error -select_streams "$2" -show_entries stream=index -of csv=p=0 "$1" | wc -l | tr -d ' '
+}
+# langs FILE TYPE: their language tags, comma separated, "-" for none
+langs() {
+    ffprobe -v error -select_streams "$2" -show_entries stream_tags=language -of csv=p=0 "$1" \
+        | awk '{ printf "%s%s", (NR > 1 ? "," : ""), ($0 == "" ? "-" : $0) }'
+}
+
+# --- Test clips ---------------------------------------------------------------
+media="$work/media"
+mkdir -p -- "$media"
+printf '1\n00:00:00,000 --> 00:00:02,000\nhello\n' > "$media/s.srt"
+# Four audio tracks (eng, fre, untagged, jpn), three subtitles (eng, spa, untagged)
+ffmpeg -v error -f lavfi -i testsrc=s=320x240:d=3 \
+    -f lavfi -i sine=d=3 -f lavfi -i sine=f=500:d=3 -f lavfi -i sine=f=700:d=3 -f lavfi -i sine=f=900:d=3 \
+    -i "$media/s.srt" -i "$media/s.srt" -i "$media/s.srt" \
+    -map 0 -map 1 -map 2 -map 3 -map 4 -map 5 -map 6 -map 7 -c:v libx264 -c:a flac -c:s srt \
+    -metadata:s:a:0 language=eng -metadata:s:a:1 language=fre -metadata:s:a:3 language=jpn \
+    -metadata:s:s:0 language=eng -metadata:s:s:1 language=spa \
+    -y "$media/langs.mkv"
+# Eleven minutes at a tiny bitrate: re-encoded at quality 0 it can only grow
+ffmpeg -v error -f lavfi -i "testsrc=s=160x90:d=660:r=10" -c:v libx264 -crf 51 -preset veryfast -y "$media/grow.mkv"
+# Long enough at 1080p that a slow encode is still running when it's killed
+ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=30 -c:v libx264 -preset ultrafast -y "$media/long.mkv"
+# HDR10 (PQ, BT.2020)
+ffmpeg -v error -f lavfi -i testsrc2=s=640x360:d=1 -vf format=yuv420p10le -c:v libx265 \
+    -x265-params colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error \
+    -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -y "$media/hdr.mkv"
+
+# fresh NAME FILE...: an empty folder with copies of the clips
+fresh() {
+    local d="$work/$1"; shift
+    rm -rf -- "$d"; mkdir -p -- "$d"
+    local f
+    for f in "$@"; do cp -- "$media/$f" "$d/"; done
+    printf '%s' "$d"
+}
+
+common=(--larger-than 0 --max-height 0 --x265-preset ultrafast --encoder cpu)
+
+# --- Stand-in podman ----------------------------------------------------------------
+mkdir -p -- "$work/bin"
+cat > "$work/bin/podman" <<'SHIM'
+#!/usr/bin/env bash
+# Runs the local ffmpeg in place of the container. Refuses absolute paths
+# that weren't mounted with -v, like a real container would.
+case $1 in
+    pull|image) exit 0 ;;
+    run) shift ;;
+    *) exit 125 ;;
+esac
+mounts=(); ep=""
+while [ $# -gt 0 ]; do
+    case $1 in
+        -v) mounts+=("${2%%:*}"); shift 2 ;;
+        --entrypoint) ep=$2; shift 2; shift; break ;;
+        --device|--group-add) shift 2 ;;
+        *) shift ;;
+    esac
+done
+[ -n "$ep" ] || exit 125
+args=()
+for a in "$@"; do
+    case $a in /usr/local/bin/*) a=${a##*/} ;; esac
+    if [[ $a == /* && $a != /dev/* ]]; then
+        seen=0
+        for m in "${mounts[@]}"; do case $a in "$m"|"$m"/*) seen=1 ;; esac; done
+        [ "$seen" -eq 1 ] || { printf 'stand-in podman: %s is not mounted\n' "$a" >&2; exit 125; }
+    fi
+    args+=("$a")
+done
+exec "${ep##*/}" "${args[@]}"
+SHIM
+chmod +x "$work/bin/podman"
+
+# --- Both scripts ----------------------------------------------------------------
+for script in "$base" "$podv"; do
+    name=${script##*/}
+    run=(bash "$script")
+    if [ "$script" = "$podv" ]; then run=(env "PATH=$work/bin:$PATH" bash "$script"); fi
+    printf '\n## %s\n' "$name"
+
+    passes "$name: --help works" "${run[@]}" --help
+    fails "$name: an unknown option fails" "${run[@]}" --bogus
+
+    d=$(fresh "$name.lang" langs.mkv)
+    passes "$name: encodes with the defaults" "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 -y
+    out="$d/langs_shrunk.mkv"
+    if [ -f "$out" ]; then
+        same "$name: default keeps English and untagged audio" "$(langs "$out" a)" "eng,-"
+        same "$name: default keeps English and untagged subtitles" "$(langs "$out" s)" "eng,-"
+        passes "$name: the original is kept by default" test -f "$d/langs.mkv"
+    else
+        bad "$name: no output file"
+    fi
+
+    d=$(fresh "$name.nomatch" langs.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 --audio-languages kor --subtitle-languages kor -y >/dev/null 2>&1 || true
+    same "$name: no audio in a listed language keeps all audio" "$(streams "$d/langs_shrunk.mkv" a)" "4"
+    same "$name: no matching subtitles keeps only untagged ones" "$(langs "$d/langs_shrunk.mkv" s)" "-"
+
+    d=$(fresh "$name.all" langs.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 --audio-languages "" --subtitle-languages "" -y >/dev/null 2>&1 || true
+    same "$name: empty lists keep every audio track" "$(streams "$d/langs_shrunk.mkv" a)" "4"
+    same "$name: empty lists keep every subtitle" "$(streams "$d/langs_shrunk.mkv" s)" "3"
+
+    d=$(fresh "$name.twocodes" langs.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 --audio-languages en,ja -y >/dev/null 2>&1 || true
+    same "$name: two-letter codes match three-letter tags" "$(langs "$d/langs_shrunk.mkv" a)" "eng,-,jpn"
+
+    d=$(fresh "$name.grow" grow.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --quality 0 -y > "$work/grow.log" 2>&1 || true
+    passes "$name: a file on track to grow is stopped early" grep -q 'At 10% it is on track' "$work/grow.log"
+    passes "$name: nothing is left behind" test ! -e "$d/grow_shrunk.mkv"
+    passes "$name: it goes on the no-gain list" grep -q 'grow.mkv' "$d/.media_transcode/no-gain.list"
+
+    d=$(fresh "$name.dry" langs.mkv)
+    passes "$name: a dry run succeeds" "${run[@]}" -i "$d" "${common[@]}" -n -y
+    passes "$name: a dry run writes no file" test ! -e "$d/langs_shrunk.mkv"
+done
+
+# --- Base script only -------------------------------------------------------
+printf '\n## media_transcode.sh: HDR, stopping, profiles, old flags\n'
+
+d=$(fresh hdr hdr.mkv)
+bash "$base" -i "$d" "${common[@]}" --give-up-at 0 -y >/dev/null 2>&1 || true
+if [ -f "$d/hdr_shrunk.mkv" ]; then
+    same "HDR is tone mapped to BT.709" \
+        "$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer -of csv=p=0 "$d/hdr_shrunk.mkv")" "bt709"
+else
+    bad "HDR: no output file"
+fi
+
+# A plain kill stops a running encode within seconds and cleans up
+d=$(fresh kill long.mkv)
+( bash "$base" -i "$d" --larger-than 0 --max-height 0 --x265-preset slow --encoder cpu --give-up-at 0 -y \
+    > "$work/kill.log" 2>&1 & printf '%s' "$!" > "$work/kill.pid" )
+sleep 5
+pid=$(cat "$work/kill.pid")
+kill "$pid" 2>/dev/null || true
+n=0
+# Before kill ran the encode in the background, this took the rest of the
+# file (99 seconds in testing); now it's ffmpeg flushing, a few seconds
+while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 60 ]; do sleep 1; n=$((n + 1)); done
+passes "kill stops it within 30 seconds" test "$n" -lt 30
+passes "kill says it was interrupted" grep -q 'Interrupted' "$work/kill.log"
+same "kill leaves no new file behind" "$(find "$d" -name '*shrunk*' | wc -l | tr -d ' ')" "0"
+passes "kill leaves the original" test -f "$d/long.mkv"
+
+# Profiles
+d=$(fresh prof langs.mkv)
+passes "save a profile" bash "$base" -i "$d" --quality 20 --save-profile t -n -y
+passes "edit it with a flag" bash "$base" --edit-profile t --quality 22
+passes "the change is in the file" grep -qx 'QUALITY="22"' "$HOME/.config/media_transcode/t.conf"
+passes "show marks it as changed" sh -c "bash '$base' --show-profile t | grep -q '^ \\* --quality *22'"
+passes "list shows it" sh -c "bash '$base' --list-profiles | grep -q '^  t '"
+fails "editing a missing profile fails" bash "$base" --edit-profile nope --quality 1
+fails "remove without a terminal or --yes refuses" bash "$base" --remove-profile t </dev/null
+passes "remove with --yes" bash "$base" --remove-profile t --yes
+passes "the profile is gone" test ! -e "$HOME/.config/media_transcode/t.conf"
+
+# Old flags still work, with a warning
+d=$(fresh old langs.mkv)
+passes "old -d and -m still run" bash "$base" -d "$d" -m 0 -n -y
+passes "and warn about the new names" sh -c "bash '$base' -d '$d' -m 0 -n -y 2>&1 | grep -q 'is now --input-dir'"
+
+printf '\n%s passed, %s failed\n' "$pass" "$failed"
+[ "$failed" -eq 0 ]

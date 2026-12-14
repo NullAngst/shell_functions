@@ -103,8 +103,12 @@ Long options take a value either way, `--quality 22` or `--quality=22`. Short on
   8-bit plays everywhere. 10-bit bands less in dark scenes and gradients, at a small cost in size, and some older TVs and boxes can't play it. Default `8`.
 - `--lossless-audio WHAT`
   What to do with lossless tracks (TrueHD, DTS-HD MA, FLAC, ALAC, PCM). `keep` copies them untouched. `eac3`, `aac` or `opus` re-encode them to that codec. Lossy tracks (AC-3, DTS core, AAC) are always copied as they are. Lossless tracks on a UHD disc can be 3 to 6 GB each, so this is often the biggest size lever after the video. Default `keep`.
+- `--audio-languages LIST`
+  Keep only audio tracks in these languages, comma separated: `eng`, or `eng,fre` for two. Two-letter codes and names work too (`en`, `english`). Tracks with no language tag (or `und`) are always kept, since plenty of discs don't tag them. If no track is in a listed language, all audio is kept, so you never end up with a silent file or one random track. `""` keeps every track. Default `eng`. Extra dubs and commentaries add up: on a disc with 11 audio tracks this can save more than the video re-encode.
+- `--subtitle-languages LIST`
+  The same for subtitles, except that with no match the file gets no subtitles, apart from untagged ones. `""` keeps every track. Default `eng`.
 - `--give-up-at PCT`
-  If the new file reaches this percentage of the original's size while encoding, stop and keep the original. The file goes on a no-gain list so later runs skip it. `0` means never give up. Default `90`.
+  Stop and keep the original if the new file gets this big, as a percentage of the original's size. Two checks: the size is projected from progress at 10% and again at 25% of the way through, and the encode stops early if the projection reaches the limit; and ffmpeg is capped at the limit itself, for files that only grow later on. Either way the file goes on a no-gain list so later runs skip it. The projection needs at least a minute of encoded video, so files under about ten minutes only get the second check. `0` means never give up. Default `90`.
 
 ### HDR sources
 
@@ -392,7 +396,8 @@ Detach with Ctrl+b then d, come back with `tmux attach -t shrink`.
 ## During a run
 
 - Ctrl+C stops right away. The half-written file is deleted, and an original in the in-progress folder is put back.
-- `kill -USR1 <pid>` finishes the current file, then stops. The pid is in the header, next to "Stop cleanly".
+- `kill <pid>` does the same as Ctrl+C, from another terminal or a script. It takes a few seconds, while ffmpeg closes the file. The pid is in the header, next to "Stop now".
+- `kill -USR1 <pid>` finishes the current file, then stops. Same pid, shown next to "Stop cleanly".
 - Run the same command again to carry on. Finished files are skipped.
 
 ## Files it creates
