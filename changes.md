@@ -7,8 +7,9 @@
 * `--show-profile NAME` prints every setting in a profile as a flag, with `*` where it differs from the default
 * `--edit-profile NAME --quality 22 ...` changes those settings in the profile, prints what changed, and saves. `-n` shows the changes without saving
 * `--edit-profile NAME` on its own opens the settings screen on that profile. Enter saves back to it without starting a run, and `q` asks before throwing away changes. Settings that would stop a run are listed, and saving anyway is allowed
-* `--delete-profile NAME` deletes a profile, asking first unless `--yes` is given
-* media_transcode_podman_README.md: how to see, change, rename and delete profiles
+* `--remove-profile NAME` removes a profile, asking first unless `--yes` is given
+* The settings screen gets a profiles line: `l` load, `e` edit, `s` save, `r` remove. `l` and `e` list the profiles numbered and take a number or a name. Loading starts from the defaults, so the screen then shows exactly that profile. `e` edits in place: Enter saves and returns to the screen, `q` returns without saving
+* media_transcode_podman_README.md: how to see, change, rename and remove profiles, from the command line and from the settings screen
 
 Reasons for changes: changing one setting in a profile meant reloading it, saving it again under the same name with a dry run, or editing the .conf file by hand. None of that was obvious, and none of it showed what had changed.
 

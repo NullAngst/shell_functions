@@ -87,7 +87,7 @@ PROFILE_NAME="default"
 EXPLICIT_PROFILE=0
 CONFIG_FILE=""
 SAVE_PROFILE=""
-# --list-profiles / --show-profile / --edit-profile / --delete-profile
+# --list-profiles / --show-profile / --edit-profile / --remove-profile
 PROFILE_ACTION=""; PROFILE_TARGET=""; PROFILE_FLAG=""
 EDIT_MODE=0
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/media_transcode_podman"
@@ -379,7 +379,9 @@ Profiles
                               saves and exits: --edit-profile movies --quality 22. With none
                               it opens the settings screen on that profile, and Enter saves.
                               Add -n to see what would change without saving.
-      --delete-profile NAME   Delete profile NAME. Asks first, unless --yes is given.
+      --remove-profile NAME   Remove profile NAME. Asks first, unless --yes is given.
+                              In the settings screen the same jobs are on keys: l load,
+                              e edit, s save, r remove.
 
 Running
   -n, --dry-run               Show what would happen, change nothing
@@ -498,7 +500,7 @@ valid_profile_name() { [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != .* ]]; }
 # ===========================================================================
 # Every setting key is a long option that takes a value (MAX_HEIGHT is
 # --max-height). These are the others.
-RUN_WITH_VALUE=" limit profile save-profile show-profile edit-profile delete-profile set audio audio-codec "
+RUN_WITH_VALUE=" limit profile save-profile show-profile edit-profile remove-profile set audio audio-codec "
 RUN_FLAGS=" dry-run yes help version list-profiles "
 
 # Flags from before version 12. They still work, with a warning naming the
@@ -584,8 +586,8 @@ parse_args() {
             save-profile)
                 SAVE_PROFILE=${val%.conf}
                 valid_profile_name "$SAVE_PROFILE" || die "Invalid profile name: $val" ;;
-            list-profiles|show-profile|edit-profile|delete-profile)
-                [ -z "$PROFILE_ACTION" ] || die "Use one of --list-profiles, --show-profile, --edit-profile or --delete-profile at a time."
+            list-profiles|show-profile|edit-profile|remove-profile)
+                [ -z "$PROFILE_ACTION" ] || die "Use one of --list-profiles, --show-profile, --edit-profile or --remove-profile at a time."
                 PROFILE_ACTION=${name%-profile*}; PROFILE_FLAG=$name
                 if [ "$name" != list-profiles ]; then
                     PROFILE_TARGET=${val%.conf}
@@ -1079,11 +1081,15 @@ draw_menu() {
     menu_item 16 "Advanced"        "presets, x265 params, GPU decode $GPU_DECODE, nice $NICE, extensions, image ${FFMPEG_CONTAINER##*/}"
     rule
     if [ "$EDIT_MODE" -ne 0 ]; then
-        printf '  %sEnter%s save to %s   %s1-16%s change   %ss%s save as   %sq%s quit without saving\n' \
-            "$C_BLD" "$C_RST" "$PROFILE_NAME" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST"
+        local leave="quit"; [ "$EDIT_MODE" -eq 2 ] && leave="back"
+        printf '  %sEnter%s save to %s   %s1-16%s change   %sq%s %s without saving\n' \
+            "$C_BLD" "$C_RST" "$PROFILE_NAME" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$leave"
+        printf '  %ss%s save as another name\n' "$C_BLD" "$C_RST"
     else
-        printf '  %sEnter%s start   %s1-16%s change   %ss%s save profile   %sn%s dry run: %s   %sq%s quit\n' \
-            "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry" "$C_BLD" "$C_RST"
+        printf '  %sEnter%s start   %s1-16%s change   %sn%s dry run: %s   %sq%s quit\n' \
+            "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry" "$C_BLD" "$C_RST"
+        printf '  Profiles: %sl%s load   %se%s edit   %ss%s save   %sr%s remove\n' \
+            "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST"
     fi
     if [ -n "$MENU_MSG" ]; then printf '\n%s\n' "$MENU_MSG"; MENU_MSG=""; fi
 }
@@ -1195,11 +1201,54 @@ menu_save_edit() {
         for e in "${VALIDATION_ERRORS[@]}"; do printf '    - %s\n' "$e"; done
         ask_yes_no "  Save '$PROFILE_NAME' anyway?" N || return 1
     fi
-    if ! settings_changed; then info "No changes to '$PROFILE_NAME'."; return 0; fi
+    if ! settings_changed; then
+        if [ "$EDIT_MODE" -eq 2 ]; then MENU_MSG="No changes to '$PROFILE_NAME'."; else info "No changes to '$PROFILE_NAME'."; fi
+        return 0
+    fi
     save_config "$file" || { MENU_MSG="${C_RED}Could not write${C_RST} $file"; return 1; }
+    if [ "$EDIT_MODE" -eq 2 ]; then
+        MENU_MSG="${C_GRN}Saved${C_RST} '$PROFILE_NAME':"$'\n'"$(print_changes)"
+    else
+        printf '\n'
+        print_changes || true
+        info "Saved profile '$PROFILE_NAME'."
+    fi
+    return 0
+}
+
+# Lists the saved profiles, numbered, and asks for one by number or name.
+# Sets REPLY_VAL to the name. Returns 1 if none is picked.
+pick_profile() {
+    local prompt=$1 names=() i choice dir
+    mapfile -t names < <(profile_names)
+    if [ "${#names[@]}" -eq 0 ]; then MENU_MSG="No saved profiles yet. s saves the settings on screen as one."; return 1; fi
     printf '\n'
-    print_changes || true
-    info "Saved profile '$PROFILE_NAME'."
+    for i in "${!names[@]}"; do
+        dir=$(profile_input_dir "$(profile_path "${names[i]}")")
+        printf '    %s%2d%s  %-20s %s\n' "$C_CYN" "$(( i + 1 ))" "$C_RST" "${names[i]}" "${dir:-(no input dir)}"
+    done
+    read -e -r -p "  $prompt (number or name, empty to cancel): " choice || return 1
+    [ -n "$choice" ] || return 1
+    if [[ $choice =~ ^[0-9]+$ ]] && [ "$(( 10#$choice ))" -ge 1 ] && [ "$(( 10#$choice ))" -le "${#names[@]}" ]; then
+        REPLY_VAL=${names[$(( 10#$choice - 1 ))]}
+    elif [ -f "$(profile_path "${choice%.conf}")" ]; then
+        REPLY_VAL=${choice%.conf}
+    else
+        MENU_MSG="No profile named '$choice'."
+        return 1
+    fi
+}
+
+# Load a profile in the settings screen. It replaces everything on screen,
+# flags given on the command line included, starting from the defaults.
+menu_load_profile() {
+    local old_image=${FFMPEG_CONTAINER:-}
+    restore_defaults
+    load_config "$(profile_path "$1")" 2>/dev/null
+    normalize_settings
+    PROFILE_NAME=$1; CONFIG_FILE=$(profile_path "$1")
+    # Another ffmpeg can do different things, so check again
+    [ "${FFMPEG_CONTAINER:-}" = "$old_image" ] || detect_ffmpeg
     return 0
 }
 
@@ -1211,7 +1260,9 @@ run_menu() {
         case ${choice,,} in
             "")
                 if [ "$EDIT_MODE" -ne 0 ]; then
-                    menu_save_edit && return 0
+                    menu_save_edit || continue
+                    [ "$EDIT_MODE" -eq 2 ] || return 0
+                    EDIT_MODE=0
                     continue
                 fi
                 if validate_settings; then
@@ -1234,7 +1285,39 @@ run_menu() {
                     MENU_MSG="${C_RED}Could not write${C_RST} $file"
                 fi ;;
             n)  [ "$EDIT_MODE" -ne 0 ] || DRY_RUN=$(( 1 - DRY_RUN )) ;;
-            q)  if [ "$EDIT_MODE" -ne 0 ] && settings_changed; then
+            l|e|r)
+                if [ "$EDIT_MODE" -ne 0 ]; then
+                    MENU_MSG="Finish editing '$PROFILE_NAME' first: Enter saves it, q leaves without saving."
+                    continue
+                fi
+                case ${choice,,} in
+                    l)  pick_profile "Load which profile" || continue
+                        menu_load_profile "$REPLY_VAL"
+                        MENU_MSG="Loaded '$REPLY_VAL'. Enter starts a run with it." ;;
+                    e)  pick_profile "Edit which profile" || continue
+                        menu_load_profile "$REPLY_VAL"
+                        take_snapshot
+                        EDIT_MODE=2 ;;
+                    r)  pick_profile "Remove which profile" || continue
+                        name=$REPLY_VAL; file=$(profile_path "$name")
+                        ask_yes_no "  Remove profile '$name' ($file)?" N || { MENU_MSG="Kept '$name'."; continue; }
+                        if rm -f -- "$file"; then
+                            MENU_MSG="Removed '$name'."
+                            [ "$name" = "$PROFILE_NAME" ] && MENU_MSG+=" Its settings are still on screen; s saves them again."
+                        else
+                            MENU_MSG="${C_RED}Could not remove${C_RST} $file"
+                        fi ;;
+                esac ;;
+            q)  if [ "$EDIT_MODE" -eq 2 ]; then
+                    if settings_changed; then
+                        ask_yes_no "  Leave without saving your changes to '$PROFILE_NAME'?" N || continue
+                        restore_snapshot
+                        MENU_MSG="Left '$PROFILE_NAME' as it was."
+                    fi
+                    EDIT_MODE=0
+                    continue
+                fi
+                if [ "$EDIT_MODE" -ne 0 ] && settings_changed; then
                     ask_yes_no "  Quit without saving your changes to '$PROFILE_NAME'?" N || continue
                 fi
                 exit 0 ;;
@@ -2459,13 +2542,38 @@ on_usr1() {
 # ===========================================================================
 # ===========================================================================
 # Profile commands: --list-profiles, --show-profile, --edit-profile,
-# --delete-profile
+# --remove-profile
 # ===========================================================================
-declare -A SNAPSHOT=()
+declare -A SNAPSHOT=() DEFAULTS=()
 take_snapshot() {
     local k
     SNAPSHOT=()
     for k in "${SETTING_KEYS[@]}"; do SNAPSHOT[$k]=${!k}; done
+}
+restore_snapshot() {
+    local k
+    for k in "${SETTING_KEYS[@]}"; do printf -v "$k" '%s' "${SNAPSHOT[$k]}"; done
+}
+# The built-in defaults, kept so a profile loaded in the settings screen
+# starts from them and not from whatever was on screen
+capture_defaults() {
+    local k
+    for k in "${SETTING_KEYS[@]}"; do DEFAULTS[$k]=${!k}; done
+}
+restore_defaults() {
+    local k
+    for k in "${SETTING_KEYS[@]}"; do printf -v "$k" '%s' "${DEFAULTS[$k]}"; done
+}
+
+# The folder a profile scans. A subshell, so loading it changes nothing here.
+profile_input_dir() { ( load_config "$1" >/dev/null 2>&1; printf '%s' "$INPUT_DIR" ); }
+
+profile_names() {
+    local f
+    for f in "$CONFIG_DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        f=${f##*/}; printf '%s\n' "${f%.conf}"
+    done
 }
 
 key_to_flag() { local f=${1,,}; printf -- '--%s' "${f//_/-}"; }
@@ -2497,16 +2605,13 @@ need_profile_file() {
 }
 
 list_profiles() {
-    local f name dir n=0
+    local name dir n=0
     printf 'Profiles in %s:\n' "$CONFIG_DIR"
-    for f in "$CONFIG_DIR"/*.conf; do
-        [ -f "$f" ] || continue
-        name=${f##*/}; name=${name%.conf}
-        # A subshell, so loading it doesn't touch this run's settings
-        dir=$( load_config "$f" >/dev/null 2>&1; printf '%s' "$INPUT_DIR" )
+    while IFS= read -r name; do
+        dir=$(profile_input_dir "$(profile_path "$name")")
         printf '  %-20s %s\n' "$name" "${dir:-(no input dir)}"
         n=$(( n + 1 ))
-    done
+    done < <(profile_names)
     if [ "$n" -eq 0 ]; then
         printf '  (none yet. Make one with --save-profile NAME.)\n'
     else
@@ -2528,15 +2633,15 @@ show_profile() {
     printf '* = differs from the built-in default\n'
 }
 
-delete_profile() {
+remove_profile() {
     local file
     file=$(need_profile_file "$1")
     if [ "$ASSUME_YES" -eq 0 ]; then
-        [ -t 0 ] || die "--delete-profile asks first, which needs a terminal. Add --yes to delete without asking."
-        ask_yes_no "Delete profile '$1' ($file)?" N || { info "Kept."; return 0; }
+        [ -t 0 ] || die "--remove-profile asks first, which needs a terminal. Add --yes to remove it without asking."
+        ask_yes_no "Remove profile '$1' ($file)?" N || { info "Kept."; return 0; }
     fi
-    rm -f -- "$file" || die "Could not delete $file"
-    info "Deleted profile '$1'."
+    rm -f -- "$file" || die "Could not remove $file"
+    info "Removed profile '$1'."
 }
 
 # --edit-profile NAME. With setting flags: change those, save, exit. With
@@ -2574,12 +2679,13 @@ main() {
     trap on_usr1 USR1
     trap on_exit EXIT
 
+    capture_defaults
     parse_args "$@"
     adopt_base_profiles
     case $PROFILE_ACTION in
         list)   list_profiles; exit 0 ;;
         show)   show_profile "$PROFILE_TARGET"; exit 0 ;;
-        delete) delete_profile "$PROFILE_TARGET"; exit 0 ;;
+        remove) remove_profile "$PROFILE_TARGET"; exit 0 ;;
         edit)   edit_profile "$PROFILE_TARGET"; exit 0 ;;
     esac
     resolve_config

@@ -166,8 +166,8 @@ This covers HDR10, HDR10+, HLG, Dolby Vision and BT.2020 SDR.
   Print every setting in a profile as a flag, with `*` where it differs from the default.
 - `--edit-profile NAME`
   Change a saved profile. With setting flags it changes those and saves. With none it opens the settings screen on the profile, and Enter saves. `-n` shows the changes without saving. Nothing gets encoded either way. See [Change one](#change-one).
-- `--delete-profile NAME`
-  Delete a profile. Asks first, unless `--yes` is given.
+- `--remove-profile NAME`
+  Remove a profile. Asks first, unless `--yes` is given.
 - `-n`, `--dry-run`
   List what would be done and change nothing.
 - `-y`, `--yes`
@@ -215,6 +215,17 @@ Every setting gets written, defaults included, so the file always says exactly w
 
 `media_transcode_podman` opens the screen. Change items by number, press `s`, and type a name.
 
+The screen's bottom line has all the profile jobs:
+
+```
+  Profiles: l load   e edit   s save   r remove
+```
+
+- `l` lists your profiles, numbered, and loads the one you pick by number or name. It replaces everything on screen, flags you gave on the command line included, so Enter then runs exactly that profile.
+- `e` does the same, then opens it for editing. Enter saves it back and returns to the screen, and `q` returns without saving (asking first if you changed something).
+- `s` saves what's on screen under a name you type. It offers the current profile's name.
+- `r` removes a profile, after asking.
+
 ### See what's saved
 
 ```
@@ -246,7 +257,7 @@ In the settings screen, give just the name:
 media_transcode_podman --edit-profile movies
 ```
 
-The screen opens on that profile, with `editing profile: movies` at the top. Change items by number, then press Enter to save back to `movies`. Nothing gets encoded. `q` quits without saving, and asks first if you changed something. If a setting would stop a run, for example a folder on a drive that isn't mounted right now, it's listed and you can save anyway.
+The screen opens on that profile, with `editing profile: movies` at the top. Change items by number, then press Enter to save back to `movies`. Nothing gets encoded. `q` quits without saving, and asks first if you changed something. It's the same editor as `e` in the settings screen, except it exits when you're done. If a setting would stop a run, for example a folder on a drive that isn't mounted right now, it's listed and you can save anyway.
 
 ### Base a new profile on an existing one
 
@@ -342,17 +353,17 @@ Two things cron needs that a terminal doesn't:
 - **The full path.** Cron's PATH is short, so use what `command -v media_transcode_podman` prints. That's `/usr/local/bin/...` for a system install, `~/.local/bin/...` for `funcupdate -u`.
 - **Lingering.** Rootless podman needs a user session, which cron doesn't have while you're logged out. Run `loginctl enable-linger "$USER"` once to fix that.
 
-Delete one. It asks first, unless you add `--yes`:
+Remove one. It asks first, unless you add `--yes`:
 
 ```
-media_transcode_podman --delete-profile uhd_keep_hdr
+media_transcode_podman --remove-profile uhd_keep_hdr
 ```
 
-Rename one by copying it under the new name, then deleting the old one:
+Rename one by copying it under the new name, then removing the old one:
 
 ```
 media_transcode_podman -p tv --save-profile shows --dry-run --yes
-media_transcode_podman --delete-profile tv
+media_transcode_podman --remove-profile tv
 ```
 
 Make one the default by saving it as `default`. A plain `media_transcode_podman` then opens with it loaded:
