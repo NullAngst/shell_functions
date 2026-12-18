@@ -54,7 +54,7 @@ A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data
 | `system_update.sh` | `system_update` | Finds the native package manager (apt, dnf, yum, zypper, pacman plus yay/paru for AUR, apk, xbps, emerge, eopkg, or nix), runs its full upgrade, then its cleanup only if the upgrade went through, then updates Flatpak and Snap if they're installed. On read-only-root openSUSE (MicroOS, Aeon, Kalpa) it uses `transactional-update` instead. `-l` / `--log` also appends to `/var/log/system_update.log`. | root |
 | `ufw_tui.sh` | `ufw_tui` | Menu-driven front end for `ufw`: list, add, and remove rules, allow or deny by port (`80/tcp`) or source IP, set default policies, enable/disable/reload, or reset. | `ufw`, root |
 | `use_my_zsh.sh` | `use_my_zsh` | Installs zsh if it's missing, makes it the login shell for you and root, and installs the bundled `zshrc` for both. See below. | root |
-| `funcupdate.sh` | `funcupdate` | Pulls the latest scripts from this repo and redeploys them. `sudo funcupdate` updates the system-wide install (Option B), `funcupdate -u` the per-user one (Option A). `-l` / `--log` also keeps a log. | `git` |
+| `funcupdate.sh` | `funcupdate` | Pulls the latest scripts from this repo and redeploys them. `funcupdate` updates the system-wide install (Option B) and asks sudo for root itself, `funcupdate -u` the per-user one (Option A). `-l` / `--log` also keeps a log. | `git` |
 
 ## Prerequisites
 
@@ -113,7 +113,9 @@ To update later, run `funcupdate -u`.
 
 No `PATH` change needed for this one. Steps 2 through 5 are also what `sudo bash funcupdate.sh` does, pulling the latest copy from GitHub.
 
-To update later, run `sudo funcupdate`.
+To update later, run `funcupdate`. It asks sudo for root itself. Don't type `sudo funcupdate`: some distros (RHEL and its clones, for one) set sudo's `secure_path` without `/usr/local/bin`, so sudo can't find the command and says `command not found`. The same goes for `system_update`, `ufw_tui` and `use_my_zsh`, which also ask sudo themselves now.
+
+If your installed funcupdate is older than that and only says "Run it with sudo", run it once by full path: `sudo /usr/local/bin/funcupdate`. After that, plain `funcupdate` works.
 
 ### What funcupdate does
 
@@ -129,7 +131,7 @@ It's careful about what it touches:
 
 Older installs used `lib/shell-functions`. Updating moves you over on its own:
 
-1. Run `sudo funcupdate` (Option B) or `bash funcupdate.sh -u` from a fresh clone (Option A). On Option B, run it a second time this once: the first run still executes your old copy of funcupdate, the second runs the new one, which removes the old directory and its links.
+1. Run `funcupdate` (Option B) or `bash funcupdate.sh -u` from a fresh clone (Option A). On Option B, run it a second time this once: the first run still executes your old copy of funcupdate, the second runs the new one, which removes the old directory and its links.
 2. Open a new terminal, so your shell forgets the old command paths.
 
 The scripts move their own files the first time they run:
@@ -190,7 +192,7 @@ Tone mapping to 8-bit is dithered, but `--bit-depth 10` still gives smoother gra
 | `pw_manager` | Settings and the known-vaults list in `~/.config/pw_manager/` (respects `$XDG_CONFIG_HOME`), open vaults in `/dev/shm` (or `$XDG_RUNTIME_DIR`), backups in a `backups/` folder next to each vault. |
 | `ripcd` | Output defaults to `~/Music` (it asks), resume checkpoints in `~/.cache/ripcd/` (respects `$XDG_CACHE_HOME`), removed once a disc rips cleanly. |
 | `use_my_zsh` | `~/.zshrc` and `/root/.zshrc` (the old ones kept as `.zshrc.bak-<date>`), `/etc/shells`, and with `-n` the useradd defaults. |
-| `system_update`, `sudo funcupdate` | `/var/log/system_update.log`, only with `-l` / `--log`. |
+| `system_update`, `funcupdate` | `/var/log/system_update.log`, only with `-l` / `--log`. |
 | `funcupdate -u` | `~/.local/state/shell_functions/funcupdate.log`, only with `-l` / `--log`. |
 | `AppImageContain` | The container list in `~/.config/appimage_contain/containers/` (respects `$XDG_CONFIG_HOME`), menu entries as `~/.local/share/applications/appimage_contain_NAME.desktop` (respects `$XDG_DATA_HOME`), and in each container folder a `.appimage_contain/` holding the unpacked app, its icon and its machine-id. Whatever the app itself writes stays in its folder. |
 
@@ -341,7 +343,7 @@ Both add `~/.local/bin` to `PATH`, so they cover step 6 of Option A.
 
 `use_my_zsh` does the whole zsh switch in one go. It checks that zsh is installed and actually runs before changing anything, offers to install it with your package manager if it isn't (apt, dnf, yum, zypper, pacman, apk, xbps, emerge, or eopkg), adds it to `/etc/shells` if it's missing there, installs the `zshrc` for you and for root with your old one backed up, and sets zsh as the login shell for both.
 
-1. Run it with sudo from your own account: `sudo use_my_zsh`, since it figures out "you" from sudo
+1. Run it from your own account: `use_my_zsh`. It asks sudo for root and figures out "you" from that
 2. Log out and back in, or just run `zsh`.
 
 Options:

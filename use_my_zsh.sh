@@ -4,7 +4,7 @@
 # zshrc from NullAngst/shell_functions for both, with the Kawaii Dark prompt
 # by default. Installs zsh first if it's missing.
 #
-# Usage: sudo use_my_zsh [-u USER] [-t THEME] [-R] [-n] [-k] [-y] [-h]
+# Usage: use_my_zsh [-u USER] [-t THEME] [-R] [-n] [-k] [-y] [-h]
 #   -u USER    set up this user (default: whoever ran sudo)
 #   -t THEME   prompt theme to make the default (default: kawaii-dark)
 #              kawaii-dark kawaii-light amber blurple modern-dark modern-light verdigris-copper
@@ -42,7 +42,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
     cat <<USAGE
-Usage: sudo $prog [-u USER] [-t THEME] [-R] [-n] [-k] [-y] [-h]
+Usage: $prog [-u USER] [-t THEME] [-R] [-n] [-k] [-y] [-h]
 
 Makes zsh the login shell for you and for root, and installs the zshrc from
 NullAngst/shell_functions for both. Installs zsh first if it's missing.
@@ -281,6 +281,7 @@ install_kitty_theme() {
 
 main() {
     local target_user="" theme="kawaii-dark" skip_root=0 new_users=0 kitty=0 opt rc=0
+    local -a orig_args=("$@")
     ASSUME_YES=0
 
     local missing=() cmd
@@ -318,7 +319,20 @@ main() {
         *) die "unknown theme '$theme'. Pick one of: $THEMES" ;;
     esac
 
-    [ "$(id -u)" -eq 0 ] || die "this changes login shells and /etc/shells, so it needs root. Run it with sudo."
+    # Re-run through sudo by full path. "sudo use_my_zsh" can't work on
+    # distros whose sudo secure_path leaves out /usr/local/bin (RHEL and its
+    # clones, for one), since sudo never finds the command there. sudo sets SUDO_USER, which is
+    # how "you" gets found below.
+    if [ "$(id -u)" -ne 0 ]; then
+        have sudo || die "this changes login shells and /etc/shells, so it needs root, and sudo is missing. Run it as root with -u USER."
+        local self
+        case "$0" in
+            /*) self="$0" ;;
+            *) self="$PWD/$0" ;;
+        esac
+        say "This changes login shells and /etc/shells, asking sudo for root"
+        exec sudo -- "$BASH" "$self" "${orig_args[@]}"
+    fi
 
     if [ -z "$target_user" ]; then
         target_user="${SUDO_USER:-}"
@@ -327,7 +341,7 @@ main() {
     if [ -n "$target_user" ]; then
         getent passwd "$target_user" >/dev/null || die "no such user: $target_user"
     elif [ "$skip_root" -eq 1 ]; then
-        die "-R leaves only the regular user, but none was given. Run it with sudo from your account, or pass -u USER."
+        die "-R leaves only the regular user, but none was given. Run it from your own account, or pass -u USER."
     else
         warn "no regular user found (not run through sudo, no -u), so only root gets set up"
     fi

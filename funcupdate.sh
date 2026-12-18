@@ -3,7 +3,7 @@
 # funcupdate - pull the latest NullAngst/shell_functions and (re)deploy it,
 # either system-wide or for just your user.
 #
-# Layout, system-wide (run with sudo):
+# Layout, system-wide (asks sudo for root itself):
 #   /usr/local/lib/shell_functions/*.sh      the scripts
 #   /usr/local/lib/shell_functions/zshrc     bundled shell configs, used by use_my_zsh
 #   /usr/local/lib/shell_functions/bashrc
@@ -44,12 +44,13 @@ die() {
 usage() {
     printf 'Usage: %s [-u] [-l] [-h]\n' "$prog"
     printf '  Pulls the latest scripts from GitHub and redeploys them.\n'
-    printf '  With no options it deploys system-wide and needs sudo.\n'
+    printf '  With no options it deploys system-wide, asking sudo for root itself.\n'
     printf '  -u, --user   deploy for your user only, under ~/.local\n'
     printf '  -l, --log    also append the output to a log file\n'
 }
 
 main() {
+    local -a orig_args=("$@")
     local missing=() cmd
     for cmd in git cp chmod ln rm rmdir mkdir mktemp readlink sed tee touch id; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
@@ -88,8 +89,19 @@ main() {
         old_lib_dir="$HOME/.local/lib/shell-functions"
         log_file="${XDG_STATE_HOME:-$HOME/.local/state}/shell_functions/funcupdate.log"
     else
+        # Re-run through sudo by full path. "sudo funcupdate" can't work on
+        # distros whose sudo secure_path leaves out /usr/local/bin (RHEL and
+        # its clones, for one), since sudo never finds the command there.
         if [ "$(id -u)" -ne 0 ]; then
-            die "this writes to /usr/local. Run it with sudo, or use -u to deploy for your user only."
+            command -v sudo >/dev/null 2>&1 ||
+                die "this writes to /usr/local and needs root, and sudo is missing. Run it as root, or use -u to deploy for your user only."
+            local self
+            case "$0" in
+                /*) self="$0" ;;
+                *) self="$PWD/$0" ;;
+            esac
+            printf '%s: this writes to /usr/local, asking sudo for root (use -u to deploy for your user only)\n' "$prog" >&2
+            exec sudo -- "$BASH" "$self" "${orig_args[@]}"
         fi
         lib_dir="/usr/local/lib/shell_functions"
         bin_dir="/usr/local/bin"

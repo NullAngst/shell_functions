@@ -68,7 +68,7 @@ media_transcode_podman : media_transcode with ffmpeg from a podman image, for di
 system_update          : Full upgrade with the native package manager plus Flatpak/Snap, needs root (system_update [-l])
 ufw_tui                : Menu-driven front end for ufw, needs root
 use_my_zsh             : Make zsh your and root's login shell with the bundled zshrc, needs root (use_my_zsh -h)
-funcupdate             : Pull the latest scripts and redeploy (sudo funcupdate, or funcupdate -u for a user install)
+funcupdate             : Pull the latest scripts and redeploy, asks sudo itself (funcupdate, or funcupdate -u for a user install)
 
 Every command takes -h for its own help.
 

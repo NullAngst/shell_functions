@@ -27,6 +27,9 @@ jobs:
       - name: shellcheck
         run: shellcheck ./*.sh tests/*.sh
 
+      - name: sudo re-run tests
+        run: bash tests/sudo_reexec_test.sh
+
       - name: AppImageContain tests
         run: AIC_REQUIRE_SANDBOX=1 bash tests/appimage_contain_test.sh
 
