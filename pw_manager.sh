@@ -43,6 +43,8 @@ CURRENT_VAULT=""
 CURRENT_VAULT_TYPE=""
 CLIP_CLEAR_PID=""
 STTY_CHANGED=0
+# The terminal settings from before, put back on exit as they were
+STTY_SAVED=""
 UI_STARTED=0
 
 ENTRIES=()
@@ -148,7 +150,9 @@ scrub_master_pwds() {
 cleanup() {
     trap - EXIT
     if [ "$STTY_CHANGED" -eq 1 ]; then
-        stty ixon 2>/dev/null || true
+        # Restores what was there: a shell that turns flow control off
+        # itself (for its own Ctrl+S) keeps it off
+        stty "$STTY_SAVED" 2>/dev/null || true
     fi
     term cnorm
     scrub_master_pwds
@@ -1638,7 +1642,9 @@ main() {
     load_config
     # CTRL+S is the save key, so flow control has to be off for it to arrive
     if [ -t 0 ]; then
-        stty -ixon 2>/dev/null && STTY_CHANGED=1
+        if STTY_SAVED="$(stty -g 2>/dev/null)"; then
+            stty -ixon 2>/dev/null && STTY_CHANGED=1
+        fi
     fi
     UI_STARTED=1
     show_main_menu

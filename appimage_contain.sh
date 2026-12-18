@@ -407,6 +407,9 @@ extract_appimage() {
 }
 
 make_machine_id() {
+    # Whatever is there goes first: the app can write to this folder, and a
+    # symlink left in its place would have the redirect write outside it
+    rm -f -- "$1/machine-id"
     tr -d '-' </proc/sys/kernel/random/uuid >"$1/machine-id"
 }
 
@@ -569,6 +572,14 @@ add_shares() {
             warn "shared $path isn't there, skipping it"
             continue
         fi
+        # Shares are saved with symlinks worked out. One that now leads
+        # somewhere else has had a symlink put in its way, which the app
+        # itself can do to a share inside its own folder. bwrap would follow
+        # it, so the share is left out.
+        if [ -L "$path" ] || [ "$(share_path "$path")" != "$path" ]; then
+            warn "shared $path now leads somewhere else through a symlink, skipping it. Share the real path with: $prog -e $c_name share-=$path share+=REAL_PATH"
+            continue
+        fi
         case "$item" in
             rw:*) bw+=(--bind "$path" "$path") ;;
             *) bw+=(--ro-bind "$path" "$path") ;;
@@ -699,8 +710,28 @@ build_sandbox() {
     done
 }
 
+# The app can write anywhere in its folder, $META included, and bwrap follows
+# symlinks in the paths it binds. A symlink put there on an earlier run would
+# show the app whatever it points at: machine-id pointing at ~/.ssh/id_ed25519
+# would make that key readable as /etc/machine-id. So only real folders and
+# files get bound.
+check_meta() {
+    local meta="$c_dir/$META" mid="$c_dir/$META/machine-id"
+    if [ -L "$meta" ] || [ ! -d "$meta" ]; then
+        die "$meta is not a plain folder, so $c_name won't run. Something in the container may have replaced it. Look at it, then swap the app in again with: $prog -u $c_name FILE"
+    fi
+    if [ -L "$meta/app" ]; then
+        die "$meta/app is a symlink, so $c_name won't run. Something in the container may have replaced it. Swap the app in again with: $prog -u $c_name FILE"
+    fi
+    if [ -L "$mid" ] || { [ -e "$mid" ] && [ ! -f "$mid" ]; }; then
+        warn "$mid was not a plain file, making a new one"
+        remove_tree "$mid"
+    fi
+}
+
 check_container() {
     [ -d "$c_dir" ] || die "the folder for $c_name is gone: $c_dir"
+    check_meta
     has_apprun "$c_dir/$META/app" || die "$c_name has no unpacked app in $c_dir/$META/app. Swap one in with: $prog -u $c_name FILE"
     if [ ! -s "$c_dir/$META/machine-id" ]; then
         make_machine_id "$c_dir/$META"
@@ -756,12 +787,15 @@ share_add() {
 }
 
 share_remove() {
-    local path item kept=() found=0
+    local path lit item kept=() found=0
     path="${1%:rw}"
     path="${path%:ro}"
+    # The path as saved matches too, for a share a symlink now leads astray
+    lit="$(expand_tilde "$path")"
+    lit="${lit%/}"
     path="$(share_path "$path")"
     for item in "${c_shares[@]}"; do
-        if [ "${item#*:}" = "$path" ]; then
+        if [ "${item#*:}" = "$path" ] || [ "${item#*:}" = "$lit" ]; then
             found=1
         else
             kept+=("$item")
@@ -1025,6 +1059,11 @@ cmd_update() {
     [ -d "$c_dir" ] || die "the folder for $c_name is gone: $c_dir"
     file="$(abs_file "$file")"
     meta="$c_dir/$META"
+    # The app can write to its folder: a symlinked $META would have the
+    # moves and deletes below land somewhere else
+    if [ -L "$meta" ]; then
+        die "$meta is a symlink, not the container's own folder. Something in the container may have replaced it. Remove it by hand, then run this again"
+    fi
     mkdir -p -- "$meta"
     remove_tree "$meta/app.new"
     extract_appimage "$file" "$meta/app.new"

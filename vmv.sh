@@ -70,6 +70,10 @@ main() {
         # directory itself behind, so the same cleanup applies. A symlink to
         # a directory was moved as a link and is already gone.
         if [ -d "$src" ] && [ ! -L "$src" ]; then
+            # find takes a leading - as an expression, so make such a name a path
+            case "$src" in
+                -*) src="./$src" ;;
+            esac
             # -empty and -delete are not POSIX, but GNU, BSD and BusyBox find
             # all have them. -delete implies -depth, so the deepest empty
             # dirs go first, up to the source dir itself if it ended up empty.
