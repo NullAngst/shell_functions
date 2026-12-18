@@ -391,6 +391,65 @@ EOF
         printf 'skip  D-Bus test (no dbus-daemon, dbus-send or xdg-dbus-proxy)\n'
     fi
 
+    # The app can write to its own folder, .appimage_contain included, and
+    # bwrap follows symlinks in what it binds. Each of these is something a
+    # hostile app could leave behind for its next run.
+    # The D-Bus test above may have left dbus=on with no bus to pass through
+    passes "turn D-Bus back off" bash "$script" -e Fake dbus=off
+    printf 'do not leak\n' >"$HOME/key.txt"
+    mid="$game/.appimage_contain/machine-id"
+    rm -f -- "$mid"
+    ln -s -- "$HOME/key.txt" "$mid"
+    out="$(bash "$script" -r Fake </dev/null 2>&1)" || true
+    same "a machine-id swapped for a symlink still runs the app" "$(value version)" 2
+    case "$(value machine_id)" in
+        *"do not leak"*) bad "a symlinked machine-id doesn't show the app the file it points at" ;;
+        *) ok "a symlinked machine-id doesn't show the app the file it points at" ;;
+    esac
+    passes "the machine-id is a plain file again" test -f "$mid" -a ! -L "$mid"
+    same "the file it pointed at is untouched" "$(cat "$HOME/key.txt")" "do not leak"
+
+    rm -f -- "$mid"
+    ln -s -- "$HOME/new_file" "$mid"
+    bash "$script" -r Fake </dev/null >/dev/null 2>&1 || true
+    passes "a dangling machine-id symlink doesn't get written through" test ! -e "$HOME/new_file"
+
+    mkdir -p -- "$work/other_app"
+    cp -- "$game/.appimage_contain/app/AppRun" "$work/other_app/AppRun"
+    mv -- "$game/.appimage_contain/app" "$game/.appimage_contain/app.real"
+    ln -s -- "$work/other_app" "$game/.appimage_contain/app"
+    fails "it won't run when the app folder is a symlink" bash "$script" -r Fake </dev/null
+    rm -f -- "$game/.appimage_contain/app"
+    mv -- "$game/.appimage_contain/app.real" "$game/.appimage_contain/app"
+
+    mv -- "$game/.appimage_contain" "$work/meta.real"
+    ln -s -- "$work/meta.real" "$game/.appimage_contain"
+    fails "it won't run when .appimage_contain is a symlink" bash "$script" -r Fake </dev/null
+    fails "-u won't swap through a symlinked .appimage_contain" bash "$script" -u Fake "$work/Fake-2.AppImage"
+    passes "and the app behind that symlink is still there" test -x "$work/meta.real/app/AppRun"
+    rm -f -- "$game/.appimage_contain"
+    mv -- "$work/meta.real" "$game/.appimage_contain"
+
+    mkdir -p -- "$game/mods"
+    printf 'shared\n' >"$game/mods/file"
+    passes "share a folder inside the container's own folder" bash "$script" -e Fake "share+=$game/mods" "env+=SHARE_RO=$game/mods"
+    rm -rf -- "$game/mods"
+    mkdir -p -- "$work/elsewhere"
+    printf 'do not leak\n' >"$work/elsewhere/file"
+    ln -s -- "$work/elsewhere" "$game/mods"
+    out="$(bash "$script" -r Fake </dev/null 2>&1)" || true
+    same "a share the app swapped for a symlink still runs the app" "$(value version)" 2
+    case "$out" in
+        *"now leads somewhere else"*) ok "a share swapped for a symlink gets a warning" ;;
+        *) bad "a share swapped for a symlink gets a warning" ;;
+    esac
+    case "$(value share_ro_read)" in
+        *"do not leak"*) bad "a share swapped for a symlink doesn't show the app where it points" ;;
+        *) ok "a share swapped for a symlink doesn't show the app where it points" ;;
+    esac
+    passes "remove that share by the path it was saved under" bash "$script" -e Fake "share-=$game/mods" env-=SHARE_RO
+    rm -f -- "$game/mods"
+
     fails "making a second container with the same name fails" \
         bash "$script" "$work/Fake-1.AppImage" "$HOME/Games/Other" -n Fake
     fails "making a container in your home folder fails" \

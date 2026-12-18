@@ -306,6 +306,8 @@ usage() {
 
 main() {
     local opt
+    # Kept for "start over", which runs the script again with the same flags
+    local -a orig_args=("$@")
     while getopts ':vh-:' opt; do
         case "$opt" in
             v) VERBOSE=1 ;;
@@ -723,9 +725,11 @@ main() {
                 ;;
             7)
                 # Starts over from the top, MusicBrainz lookup included.
-                # exec replaces this process without running the EXIT trap
+                # exec replaces this process without running the EXIT trap.
+                # Through $BASH, so it works without the executable bit, and
+                # with the original flags, since $@ is empty after parsing.
                 cleanup
-                exec "$0" "$@"
+                exec "$BASH" "$0" "${orig_args[@]}"
                 ;;
             "") break ;;
         esac

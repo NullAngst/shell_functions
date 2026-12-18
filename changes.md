@@ -1,5 +1,18 @@
 # Changes
 
+2026.12.17 - Security patches
+
+* AppImageContain: a sandboxed app could read any file you can read, from its second run on. Its home is the container folder, so it can write to `.appimage_contain/` inside it, and bwrap follows symlinks in the paths it binds. An app that swapped `machine-id` for a symlink to, say, `~/.ssh/id_ed25519` got that key as `/etc/machine-id` on the next run. Swapping the `app` folder or `.appimage_contain` itself for a symlink worked the same way
+* AppImageContain: before binding, a `.appimage_contain` or `app` that is a symlink now stops the run with a message, and a `machine-id` that isn't a plain file is replaced with a new one. Writing a new `machine-id` removes whatever is there first, so a dangling symlink can't redirect the write outside the folder
+* AppImageContain: `-u` refuses to swap through a symlinked `.appimage_contain`, where its moves and deletes would have landed somewhere else
+* AppImageContain: a share that no longer leads where it was saved (a symlink put in its way, which the app can do to a share inside its own folder) is skipped with a warning. `share-=PATH` also matches the path as saved, so such a share can be removed
+* tests/appimage_contain_test.sh: checks for each of the above, run in real sandboxes. Nine of them fail on the old script
+* vmv: a source folder whose name starts with `-` was moved, but its emptied folders stayed behind, since find read the name as an option
+* ripcd: "Start over" lost `-v`, and failed when the file had no executable bit. It now runs the script through bash with the original flags
+* pw_manager: on exit it turned flow control on, even for a shell that had it off for its own Ctrl+S. It now puts the terminal back the way it was
+
+Reasons for changes: a full review of the repo. The AppImageContain hole defeats the point of the sandbox, and it was confirmed by having a test app read a file outside its folder. The rest were reproduced before fixing.
+
 2026.12.17 - Bug fixes
 
 * funcupdate, system_update, ufw_tui, use_my_zsh: started as a regular user, they now re-run themselves through sudo by full path and pass their arguments along. Before, funcupdate said "Run it with sudo", and `sudo funcupdate` then failed with `command not found` on distros whose sudo `secure_path` leaves out `/usr/local/bin`, like RHEL and its clones. The only way through was `sudo su`
