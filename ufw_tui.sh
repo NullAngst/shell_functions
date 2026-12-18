@@ -4,7 +4,7 @@
 # or deny by port (80/tcp) or source IP, set default policies,
 # enable/disable/reload, or reset.
 #
-# Usage: sudo ufw_tui [-h]
+# Usage: ufw_tui [-h]   (asks sudo for root itself)
 
 # Strict mode and exit would leak into the calling shell, so refuse to be sourced.
 (return 0 2>/dev/null) && { printf 'ufw_tui: run this as a command, do not source it\n' >&2; return 1; }
@@ -14,7 +14,7 @@ set -euo pipefail
 prog=ufw_tui
 
 usage() {
-    printf 'Usage: sudo %s [-h]\n' "$prog"
+    printf 'Usage: %s [-h]   (asks sudo for root itself)\n' "$prog"
     printf '  Menu-driven front end for ufw: list, add and remove rules, set default\n'
     printf '  policies, enable, disable, reload or reset the firewall.\n'
 }
@@ -186,6 +186,7 @@ new_rule() {
 
 main() {
     local main_opt reset_confirm opt
+    local -a orig_args=("$@")
 
     if ! command -v ufw >/dev/null 2>&1; then
         printf '%s: missing required commands: ufw\n' "$prog" >&2
@@ -210,9 +211,21 @@ main() {
         exit 1
     fi
 
+    # Re-run through sudo by full path. "sudo ufw_tui" can't work on distros
+    # whose sudo secure_path leaves out /usr/local/bin (RHEL and its clones, for
+    # one), since sudo never finds the command there.
     if [ "$(id -u)" -ne 0 ]; then
-        printf '%s: this must be run as root. Use sudo.\n' "$prog" >&2
-        exit 1
+        if ! command -v sudo >/dev/null 2>&1; then
+            printf '%s: this must be run as root, and sudo is missing.\n' "$prog" >&2
+            exit 1
+        fi
+        local self
+        case "$0" in
+            /*) self="$0" ;;
+            *) self="$PWD/$0" ;;
+        esac
+        printf '%s: needs root, asking sudo\n' "$prog" >&2
+        exec sudo -- "$BASH" "$self" "${orig_args[@]}"
     fi
 
     while true; do

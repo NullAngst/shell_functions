@@ -1,5 +1,15 @@
 # Changes
 
+2026.12.17 - Bug fixes
+
+* funcupdate, system_update, ufw_tui, use_my_zsh: started as a regular user, they now re-run themselves through sudo by full path and pass their arguments along. Before, funcupdate said "Run it with sudo", and `sudo funcupdate` then failed with `command not found` on distros whose sudo `secure_path` leaves out `/usr/local/bin`, like RHEL and its clones. The only way through was `sudo su`
+* If sudo isn't installed, each one says so and stops, as before
+* use_my_zsh: going through sudo sets `SUDO_USER`, so it still finds "you" the same way
+* Usage lines, funchelp and the README say to run them without `sudo`. The README covers running an older funcupdate once by full path: `sudo /usr/local/bin/funcupdate`
+* `tests/sudo_reexec_test.sh`: checks all four hand sudo the right command with a fake id and a fake sudo, and that `funcupdate -u` never asks for root. CI runs it
+
+Reasons for changes: on those systems the error message pointed at a command that could not work, so updating needed a root shell.
+
 2026.12.13 - New features
 
 * media_transcode, media_transcode_podman 13: profiles can be listed, shown, edited and deleted from the script

@@ -89,6 +89,6 @@ Check these against current docs when something breaks, or once or twice a year 
 2. Repeat steps 1 through 3 above.
 3. Bump the version where a script has one (`VERSION` in `media_transcode.sh` and `media_transcode_podman.sh`, which move together, `SCRIPT_REVISION` in `ripcd.sh`). A release bumps the minor number, no patch numbers.
 4. Add an entry at the top of `changes.md` in the usual format.
-5. Push, then `sudo funcupdate` (or `funcupdate -u`) on the machines that use it.
+5. Push, then `funcupdate` (or `funcupdate -u`) on the machines that use it.
 
 Now the scripts are linted, tested, and current with upstream, and everything is working as it should be.

@@ -4,7 +4,7 @@
 # manager, runs its full upgrade and cleanup, then updates Flatpak and Snap
 # if they're installed.
 #
-# Usage: sudo system_update [-l] [-h]
+# Usage: system_update [-l] [-h]   (asks sudo for root itself)
 #   -l, --log   also append everything to /var/log/system_update.log
 
 # Strict mode and exit would leak into the calling shell, so refuse to be sourced.
@@ -18,7 +18,7 @@ ERRORS=0
 ENABLE_LOGGING=0
 
 usage() {
-    printf 'Usage: sudo %s [-l] [-h]\n' "$prog"
+    printf 'Usage: %s [-l] [-h]   (asks sudo for root itself)\n' "$prog"
     printf '  Runs a full upgrade and cleanup with the native package manager,\n'
     printf '  then updates Flatpak and Snap if they are installed.\n'
     printf '  -l, --log   also append everything to %s\n' "$LOG_FILE"
@@ -364,6 +364,7 @@ update_flatpak() {
 }
 
 main() {
+    local -a orig_args=("$@")
     local missing=() cmd
     for cmd in date awk cut getent uname tee id; do
         has_cmd "$cmd" || missing+=("$cmd")
@@ -394,9 +395,21 @@ main() {
         exit 1
     fi
 
+    # Re-run through sudo by full path. "sudo system_update" can't work on
+    # distros whose sudo secure_path leaves out /usr/local/bin (RHEL and its
+    # clones, for one), since sudo never finds the command there.
     if [ "$(id -u)" -ne 0 ]; then
-        printf '%s: this must be run as root.\n' "$prog" >&2
-        exit 1
+        if ! has_cmd sudo; then
+            printf '%s: this must be run as root, and sudo is missing.\n' "$prog" >&2
+            exit 1
+        fi
+        local self
+        case "$0" in
+            /*) self="$0" ;;
+            *) self="$PWD/$0" ;;
+        esac
+        printf '%s: needs root, asking sudo\n' "$prog" >&2
+        exec sudo -- "$BASH" "$self" "${orig_args[@]}"
     fi
 
     if [ "$ENABLE_LOGGING" -eq 1 ] && ! touch -- "$LOG_FILE" 2>/dev/null; then
