@@ -1,5 +1,15 @@
 # Changes
 
+2026.12.20 - Bug fixes
+
+* bashrc, zshrc: `sudo system_update` (or `sudo funcupdate`, `sudo ufw_tui`, `sudo use_my_zsh`, or any of these scripts) works on distros whose sudo `secure_path` leaves out `/usr/local/bin` and `~/.local/bin`. A small `sudo` function hands sudo the full path when the command is a symlink into a shell_functions folder. Anything else, a path, or a command after an option like `-u` goes to sudo untouched
+* That also covers a machine still running copies from before the scripts asked sudo themselves, which say "this must be run as root" and can't be reached through sudo
+* funcupdate: after a system-wide update, warns when the user who ran sudo still has a per-user install in `~/.local/bin`. The rc files put that folder first on PATH, so those links keep running the old copy and the update never shows up. The warning names the commands and gives the command that removes them
+* README: covers the stale per-user install, the "this must be run as root" message from old copies, and copying the new rc file over your own
+* `tests/sudo_wrapper_test.sh`: checks the wrapper in interactive bash and zsh with a fake install and a fake sudo. Four of its cases fail on the old rc files. CI runs it
+
+Reasons for changes: `sudo system_update` still failed with "command not found" on a machine with an older install. The scripts' own fix only helps once they're updated, and typing sudo first is habit, so the shell now handles it.
+
 2026.12.17 - Security patches
 
 * AppImageContain: a sandboxed app could read any file you can read, from its second run on. Its home is the container folder, so it can write to `.appimage_contain/` inside it, and bwrap follows symlinks in the paths it binds. An app that swapped `machine-id` for a symlink to, say, `~/.ssh/id_ed25519` got that key as `/etc/machine-id` on the next run. Swapping the `app` folder or `.appimage_contain` itself for a symlink worked the same way

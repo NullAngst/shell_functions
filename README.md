@@ -113,9 +113,11 @@ To update later, run `funcupdate -u`.
 
 No `PATH` change needed for this one. Steps 2 through 5 are also what `sudo bash funcupdate.sh` does, pulling the latest copy from GitHub.
 
-To update later, run `funcupdate`. It asks sudo for root itself. Don't type `sudo funcupdate`: some distros (RHEL and its clones, for one) set sudo's `secure_path` without `/usr/local/bin`, so sudo can't find the command and says `command not found`. The same goes for `system_update`, `ufw_tui` and `use_my_zsh`, which also ask sudo themselves now.
+To update later, run `funcupdate`. It asks sudo for root itself, and so do `system_update`, `ufw_tui` and `use_my_zsh`. Some distros (RHEL and its clones, for one) set sudo's `secure_path` without `/usr/local/bin`, so a plain shell's `sudo funcupdate` can't find the command and says `command not found`. The bundled bashrc and zshrc fix that: their `sudo` hands sudo the full path when the command is one of these scripts, and leaves everything else alone. Your `~/.bashrc` or `~/.zshrc` is a copy, so after an update copy the new one over it (`use_my_zsh` does that for zsh) to pick up changes like this.
 
-If your installed funcupdate is older than that and only says "Run it with sudo", run it once by full path: `sudo /usr/local/bin/funcupdate`. After that, plain `funcupdate` works.
+If your installed copy is older than that and only says "Run it with sudo" or "this must be run as root", run funcupdate once by full path: `sudo /usr/local/bin/funcupdate`. After that, plain `funcupdate` works.
+
+If you once did a per-user install (`funcupdate -u`) and later switched to this one, the old links in `~/.local/bin` come first on PATH and keep running the old copy. funcupdate warns about that after a system-wide update and prints the command that removes them.
 
 ### What funcupdate does
 

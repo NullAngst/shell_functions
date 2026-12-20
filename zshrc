@@ -71,6 +71,22 @@ fi
 typeset -U path
 path=("$HOME/.local/bin" $path)
 
+# Some distros (RHEL and its clones, for one) give sudo a secure_path without
+# /usr/local/bin or ~/.local/bin, so "sudo system_update" says "command not
+# found". When the command is one of these scripts, sudo gets its full path.
+# Anything else, and anything after an option like -u, goes to sudo untouched.
+sudo() {
+    local cmd
+    if (( $# )) && [[ $1 != -* && $1 != */* ]]; then
+        cmd=${commands[$1]}
+        if [[ -n $cmd && -L $cmd && ( ${cmd:A} == */lib/shell_functions/*.sh || ${cmd:A} == */lib/shell-functions/*.sh ) ]]; then
+            shift
+            set -- "$cmd" "$@"
+        fi
+    fi
+    command sudo "$@"
+}
+
 # ------------------------------------------------------------------------------
 # --- Zsh Configuration
 # ------------------------------------------------------------------------------
