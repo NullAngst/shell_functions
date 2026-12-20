@@ -202,7 +202,40 @@ main() {
             *":$bin_dir:"*) ;;
             *) printf 'Note: %s is not on your PATH yet. See the README, step 6 of Option A.\n' "$bin_dir" ;;
         esac
+    else
+        warn_shadowed "$bin_dir"
     fi
+}
+
+# A per-user install (funcupdate -u) leaves links in ~/.local/bin, which the
+# bundled rc files put ahead of /usr/local/bin on PATH. Those links keep
+# running the user copy, however old, so this system-wide update never shows
+# up for that user. Only the user who ran sudo gets checked, since that's who
+# is about to type the commands.
+warn_shadowed() {
+    local bin_dir="$1" home link target name shadowed=""
+    [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] || return 0
+    command -v getent >/dev/null 2>&1 || return 0
+    home="$(getent passwd "$SUDO_USER")" || return 0
+    # name:pw:uid:gid:gecos:home:shell, field 6
+    home="${home#*:*:*:*:*:}"
+    home="${home%%:*}"
+    [ -n "$home" ] && [ -d "$home/.local/bin" ] || return 0
+    for link in "$home/.local/bin"/*; do
+        [ -L "$link" ] || continue
+        target="$(readlink -- "$link")"
+        case "$target" in
+            "$home/.local/lib/shell_functions/"*|"$home/.local/lib/shell-functions/"*) ;;
+            *) continue ;;
+        esac
+        name="${link##*/}"
+        [ -L "$bin_dir/$name" ] && shadowed="$shadowed $name"
+    done
+    [ -n "$shadowed" ] || return 0
+    printf '\nWARNING: %s also has a per-user install in %s/.local/bin, and it comes first on PATH.\n' "$SUDO_USER" "$home" >&2
+    printf 'These commands still run that copy, not the one just deployed:%s\n' "$shadowed" >&2
+    printf 'Keep it current with "funcupdate -u" as %s, or remove it (as %s):\n' "$SUDO_USER" "$SUDO_USER" >&2
+    printf "  find ~/.local/bin -maxdepth 1 -type l -lname '*/.local/lib/shell_functions/*' -delete && rm -rf ~/.local/lib/shell_functions\n" >&2
 }
 
 main "$@"

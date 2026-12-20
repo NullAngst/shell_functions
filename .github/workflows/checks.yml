@@ -15,7 +15,7 @@ jobs:
       - name: Install the tools the checks use
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck bubblewrap squashfs-tools dbus xdg-dbus-proxy ffmpeg
+          sudo apt-get install -y shellcheck bubblewrap squashfs-tools dbus xdg-dbus-proxy ffmpeg zsh
 
       # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor,
       # which stops bwrap. Fine to lift on a throwaway runner.
@@ -29,6 +29,9 @@ jobs:
 
       - name: sudo re-run tests
         run: bash tests/sudo_reexec_test.sh
+
+      - name: sudo wrapper tests
+        run: bash tests/sudo_wrapper_test.sh
 
       - name: AppImageContain tests
         run: AIC_REQUIRE_SANDBOX=1 bash tests/appimage_contain_test.sh

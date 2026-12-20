@@ -84,6 +84,31 @@ case ":$PATH:" in
     *) export PATH="$HOME/.local/bin:$PATH" ;;
 esac
 
+# Some distros (RHEL and its clones, for one) give sudo a secure_path without
+# /usr/local/bin or ~/.local/bin, so "sudo system_update" says "command not
+# found". When the command is one of these scripts, sudo gets its full path.
+# Anything else, and anything after an option like -u, goes to sudo untouched.
+sudo() {
+    local cmd
+    if [ "$#" -gt 0 ]; then
+        case "$1" in
+            -*|*/*) ;;
+            *)
+                cmd="$(type -P -- "$1")" || cmd=""
+                if [ -n "$cmd" ] && [ -L "$cmd" ]; then
+                    case "$(readlink -- "$cmd")" in
+                        */lib/shell_functions/*.sh|*/lib/shell-functions/*.sh)
+                            shift
+                            set -- "$cmd" "$@"
+                            ;;
+                    esac
+                fi
+                ;;
+        esac
+    fi
+    command sudo "$@"
+}
+
 # ------------------------------------------------------------------------------
 # --- Bash Configuration
 # ------------------------------------------------------------------------------
