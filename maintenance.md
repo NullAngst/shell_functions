@@ -16,6 +16,8 @@ What to check every couple of months to keep these scripts working, and how to u
 3. Run it on the bash config too: `shellcheck -s bash bashrc`
 4. Syntax-check the zsh config: `zsh -n zshrc`
 
+CI runs 3 and 4 as well.
+
 A new shellcheck release sometimes adds checks. Fix what it finds rather than adding a disable comment, unless the code is right and shellcheck can't tell (trap handlers, jq filters in single quotes). Every existing disable has a comment saying why. Trap handlers carry both `SC2317` and `SC2329`, since shellcheck 0.9 and 0.10+ report the same thing under different codes.
 
 ## 2. Check the house rules still hold
@@ -30,8 +32,16 @@ These greps should print nothing. Anything they find is a regression.
 6. No eval or getopt: `grep -nwE 'eval|getopt' *.sh | grep -v '^[^:]*:[0-9]*: *#'`
 7. Every script in strict mode: `grep -L 'set -euo pipefail' *.sh`
 8. No hyphens in script names: `find . -maxdepth 1 -name '*-*.sh'`
+9. Python never picks up modules from the current folder: `grep -n 'python3' *.sh | grep -E 'python3 (-|-c)( |$)'`. It has to be `python3 -I -`.
+10. Every script that uses `cd` drops CDPATH first: `for f in $(grep -lE '(^|[ (])cd (-P )?--' *.sh); do grep -q 'unset CDPATH' "$f" || printf '%s\n' "$f"; done`
 
-Two rules don't grep well, so read new code for them: `[[ ]]` only where it does pattern matching (`==` with a glob, or `=~`), plain tests use `[ ]`; and `(( ))` only for `for` loops, with `$(( ))` inside `[ ]` for everything else.
+These don't grep well, so read new code for them:
+
+- `[[ ]]` only where it does pattern matching (`==` with a glob, or `=~`), plain tests use `[ ]`.
+- `(( ))` only for `for` loops, with `$(( ))` inside `[ ]` for everything else.
+- A number someone typed goes through `$((10#$n))` before any arithmetic, or 08 and 09 stop the script as broken octal numbers.
+- "Does this path exist" before writing to it needs `[ -e "$p" ] || [ -L "$p" ]`. `-e` alone says no to a symlink that leads nowhere, and the write then goes through it.
+- A file name handed to rsync, tar or ffmpeg can hold a colon, which all three can read as a host or a protocol. A `./` in front settles it.
 
 ## 3. Smoke test the cheap ones
 
@@ -49,13 +59,14 @@ None of these change anything outside a temp directory. Run them with `bash`, si
 7.6. On a machine with podman and an AMD or Intel GPU, run step 5 of the setup in `media_transcode_podman_README.md` (it should print `VAAPI_OK`), then `bash media_transcode_podman.sh -i . --larger-than 0 --encoder vaapi --give-up-at 0 -y` on the step 7 folder. The header should say `ffmpeg : from podman image ...`.
 7.7. Profile commands, with a scratch home so your real profiles aren't touched: `HOME=$(mktemp -d) bash media_transcode.sh -i . --save-profile t -n -y`, then with the same `HOME`: `--edit-profile t --quality 22` should print `--quality 15 -> 22`, `--show-profile t` should mark it with `*`, `--list-profiles` should list `t`, and `--remove-profile t --yes` should remove it. Then run with no arguments in a terminal: the bottom line should read `Profiles: l load   e edit   s save   r remove`.
 7.75. media_transcode: `bash tests/media_transcode_test.sh`. It makes its own clips and its own throwaway home, takes about a minute, and should end with `0 failed`. Without ffmpeg and libx265 it skips itself; CI runs it with `MT_REQUIRE=1`, which turns that into a failure. It runs the podman variant through a stand-in podman, so it can't check the image, the GPU or the newer ffmpeg in it. Steps 7.5 to 7.7 still cover those by hand.
+7.76. The smaller commands: `bash tests/small_tools_test.sh` runs cleandir, vcp, vmv, scrmgr, the shred scripts, moveav, sort_by_type, decode, ffile, the encrypt scripts, unpack, 2flac and `funcupdate -u` on files in a temp folder. `bash tests/functions_test.sh` covers what can't be run start to finish: functions out of pw_manager, ripcd, use_my_zsh and system_update, and the prompts from both rc files. Both should end with `0 failed`. The first one skips parts whose tools you don't have; CI runs it with `ST_REQUIRE=1`, which turns that into a failure.
 7.8. AppImageContain: `bash tests/appimage_contain_test.sh`. It makes its own throwaway home, so your real containers aren't touched, and it should end with `0 failed`. It needs `bwrap`, `mksquashfs` and `unsquashfs` for the sandbox half and `dbus-daemon`, `dbus-send` and `xdg-dbus-proxy` for the D-Bus part; without them it says `skip` for those parts. CI runs it with `AIC_REQUIRE_SANDBOX=1`, which turns a skip into a failure. What it can't check is the desktop, so with a real game container also check, every few months:
    - picture and sound come up, and a controller works with `profile=gaming`
    - with `dbus=on`, the screen doesn't dim during a long stretch of controller-only play
    - `-m` puts it in the applications menu with its icon, and it launches from there
 8. `sudo bash system_update.sh` on one machine, since package manager flags drift (see below)
 
-For `pw_manager`, make a throwaway vault in a temp directory, add an entry, save, reopen it, export to CSV and import that CSV into a second vault. That covers every gpg and tar path in it.
+For `pw_manager`, the test above covers the functions but not the screens. Make a throwaway vault in a temp directory, add an entry, save, reopen it, export to CSV and import that CSV into a second vault. That covers every gpg and tar path in it.
 
 ## 4. Things that change upstream
 
@@ -69,6 +80,7 @@ Check these against current docs when something breaks, or once or twice a year 
 - bubblewrap and AppImage (`AppImageContain`): it needs bwrap 0.5 or newer for `--clearenv` and `--perms`; check `bwrap --help` if an option ever gets renamed. The AppImage runtime still puts the squashfs image right after the ELF section headers, and the script finds it the same way the runtime does. If a new runtime changes that, or more AppImages switch to DwarFS, unpacking falls back to the sandboxed `--appimage-extract` and says so. `unsquashfs -o` (offset) has been there since squashfs-tools 4.4. Socket names it looks for: `$WAYLAND_DISPLAY`, `/tmp/.X11-unix`, `$XDG_RUNTIME_DIR/pipewire-0` and `$XDG_RUNTIME_DIR/pulse/native`. If games lose sound or picture after a desktop update, check those first. If `/etc/resolv.conf` stops being a symlink or points somewhere new, DNS inside breaks while the network itself works.
 - xdg-dbus-proxy (`AppImageContain` with `dbus=on`): it relies on `--filter`, `--talk=NAME` and `--fd=FD` (the proxy writes one byte when ready and exits when that pipe closes), and on bwrap's `--sync-fd`. The services it lets through are `DBUS_TALK` at the top of the script: `org.freedesktop.ScreenSaver` and `org.freedesktop.Notifications`. If KDE or GNOME moves screen-awake requests to another name, games will start dimming again, and that list is the place to fix it.
 - GitHub Actions (`.github/workflows/checks.yml`): the runner's Ubuntu blocks bwrap's user namespaces through AppArmor, and the workflow lifts that with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`. If a newer runner image renames that setting, the sandbox tests fail with a uid map error. It uses `actions/checkout@v5`; bump the major version when GitHub deprecates it.
+- MusicBrainz cover art (`ripcd`): only JPEG, PNG and GIF count as a picture (`is_picture`), since flac refuses to encode with anything else. If covers stop showing up, check what format the archive serves now.
 - The linuxserver ffmpeg image (`media_transcode_podman`): check the [Dockerfile](https://github.com/linuxserver/docker-ffmpeg/blob/master/Dockerfile) still builds Mesa with `-Dvideo-codecs=all`, and that ffmpeg and ffprobe are still at `/usr/local/bin`. The script calls those paths directly and skips the image's entrypoint, since that entrypoint prints to stdout (breaking progress and ffprobe parsing) and switches users by file owner, which goes wrong under rootless podman. Each run pulls the image, and old layers pile up, so `podman image prune -f` now and then.
 
 - GnuPG (`pw_manager`, `file_encrypt`, `folder_encrypt`): the `--s2k-*` options and `--pinentry-mode loopback`. If gpg ever changes its defaults, existing vaults still open, since gpg reads the parameters from the file itself.
@@ -88,7 +100,7 @@ Check these against current docs when something breaks, or once or twice a year 
 1. Make the change on a branch.
 2. Repeat steps 1 through 3 above.
 3. Bump the version where a script has one (`VERSION` in `media_transcode.sh` and `media_transcode_podman.sh`, which move together, `SCRIPT_REVISION` in `ripcd.sh`). A release bumps the minor number, no patch numbers.
-4. Add an entry at the top of `changes.md` in the usual format.
+4. Add an entry at the top of `CHANGELOG.md` in the [Better Changelogs](https://github.com/NullAngst/Better_Changelogs) format.
 5. Push, then `funcupdate` (or `funcupdate -u`) on the machines that use it.
 
 Now the scripts are linted, tested, and current with upstream, and everything is working as it should be.

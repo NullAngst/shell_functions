@@ -52,7 +52,6 @@ EOF
 _unpack_warn() { printf 'unpack: %s\n' "$*" >&2; }
 _unpack_info() { printf '%s\n' "$*"; }
 _unpack_have() { command -v "$1" >/dev/null 2>&1; }
-_unpack_lower() { printf '%s' "${1,,}"; }
 
 # Run an extractor with stdin closed (so it can never block on a password
 # prompt) and stdout suppressed unless -v was given. stderr always passes
@@ -121,8 +120,7 @@ _unpack_is_continuation() {
 # Remove one known archive suffix from a basename, preserving its case.
 _unpack_strip_suffix() {
     local b="$1"
-    local lb=""
-    lb=$(_unpack_lower "$b")
+    local lb="${b,,}"
 
     case "$lb" in
         *.part[0-9]*.rar)
@@ -151,15 +149,18 @@ _unpack_strip_suffix() {
 }
 
 # A path that does not exist yet, so extraction never merges into or
-# overwrites something that was already there.
+# overwrites something that was already there. A symlink that leads nowhere
+# counts as there: -e says no to it, but writing to it creates the file it
+# points at. An archive can hold a link called "x" and a file "x.gz", and
+# decompressing that one would have written outside the folder.
 _unpack_unique_path() {
     local p="$1"
     local i=1
-    if [ ! -e "$p" ]; then
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then
         printf '%s' "$p"
         return
     fi
-    while [ -e "${p}_$i" ]; do
+    while [ -e "${p}_$i" ] || [ -L "${p}_$i" ]; do
         i=$((i + 1))
     done
     printf '%s' "${p}_$i"
@@ -282,7 +283,7 @@ _unpack_dir() {
         # Removed as a sibling volume, or already unpacked as a nested result
         [ -f "$f" ] || continue
         b="${f##*/}"
-        bl=$(_unpack_lower "$b")
+        bl="${b,,}"
         _unpack_kind "$bl" >/dev/null 2>&1 || continue
         if _unpack_is_continuation "$bl"; then
             continue
@@ -295,8 +296,11 @@ _unpack_dir() {
 
 _unpack_one() {
     local target="$1" depth="$2"
+    # A leading - could pass for an option, tar takes "Live: 1999.tar" for a
+    # file on a host called Live, and @ marks a list file for 7z and rar
     case "$target" in
-        -*) target="./$target" ;;
+        /*|./*|../*) ;;
+        -*|@*|*:*) target="./$target" ;;
     esac
 
     if [ "$depth" -gt "$_unpack_maxdepth" ]; then
@@ -316,7 +320,7 @@ _unpack_one() {
     local dir="" base="" lb=""
     dir=$(dirname -- "$target")
     base=$(basename -- "$target")
-    lb=$(_unpack_lower "$base")
+    lb="${base,,}"
 
     if _unpack_is_continuation "$lb"; then
         _unpack_info "skipping '$base': part of a multi-volume set, unpack the first volume instead"
@@ -348,7 +352,8 @@ _unpack_one() {
                 rm -f -- "$target"
             fi
             local outlb=""
-            outlb=$(_unpack_lower "${out##*/}")
+            outlb="${out##*/}"
+            outlb="${outlb,,}"
             if _unpack_kind "$outlb" >/dev/null 2>&1; then
                 _unpack_one "$out" $((depth + 1)) || return 1
             fi

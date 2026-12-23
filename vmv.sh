@@ -16,6 +16,8 @@ usage() {
     printf 'Usage: %s [-h] [--] <source> [source...] <destination>\n' "$prog"
     printf '  Moves with rsync, then removes source directories left empty.\n'
     printf '  Put -- before a source whose name starts with -.\n'
+    printf '  host:path is a remote path for rsync. For a new local destination with a\n'
+    printf '  colon in its name, put ./ in front.\n'
 }
 
 need_cmds() {
@@ -27,6 +29,23 @@ need_cmds() {
         printf '%s: missing required commands: %s\n' "$prog" "${missing[*]}" >&2
         exit 1
     fi
+}
+
+# True when moving SRC to DEST would put it right where it already is.
+# rsync before 3.2.6 doesn't notice: it calls the file up to date, then
+# removes the source, which was the only copy.
+already_there() {
+    local src="$1" dest="$2" name
+    if [ ! -d "$dest" ]; then
+        [ "$src" -ef "$dest" ]
+        return
+    fi
+    case "$src" in
+        # "The contents of", so they land straight in dest
+        */|.|..|*/.|*/..) [ "$src" -ef "$dest" ]; return ;;
+    esac
+    name="${src##*/}"
+    [ "$src" -ef "${dest%/}/$name" ]
 }
 
 main() {
@@ -52,10 +71,32 @@ main() {
         exit 1
     fi
 
-    local args=("$@")
+    # rsync takes "Live: 1999.flac" for a file on a host called Live. When a
+    # path like that exists here, a ./ in front keeps it local.
+    local p
+    local -a args=()
+    for p in "$@"; do
+        case "$p" in
+            /*|./*|../*) ;;
+            *:*)
+                if [ -e "$p" ] || [ -L "$p" ]; then
+                    p="./$p"
+                fi
+                ;;
+        esac
+        args+=("$p")
+    done
+
     local dest="${args[$# - 1]}"
     local sources=("${args[@]:0:$# - 1}")
     local src rc=0
+
+    for src in "${sources[@]}"; do
+        if already_there "$src" "$dest"; then
+            printf '%s: "%s" is already there, nothing was moved\n' "$prog" "$src" >&2
+            exit 1
+        fi
+    done
 
     # -- ends rsync's option parsing too, so a source named "-n" is a path
     rsync -vpartlXEHhP --info=progress2 --remove-source-files -- "${sources[@]}" "$dest" || rc=$?

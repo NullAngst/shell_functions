@@ -150,9 +150,17 @@ _prompt_build() {
     history -a
     history -n
 
-    local git_branch="" branch arrow_color
+    local git_branch="" branch arrow_color rc=0
     PROMPT_GIT_BRANCH=""
-    if branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null); then
+    # symbolic-ref also knows the branch in a new repo with no commits yet.
+    # It returns 1 on a detached HEAD, which gets the short commit instead,
+    # and 128 outside a repo.
+    branch=$(git symbolic-ref -q --short HEAD 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        rc=0
+        branch=$(git rev-parse --short HEAD 2>/dev/null) || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
         # The branch name goes in by reference, not pasted into PS1. Git
         # allows $( in branch names, and PS1 text gets expanded, so a pasted
         # name would run as a command the moment you cd into that repo.

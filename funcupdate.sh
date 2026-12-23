@@ -28,11 +28,15 @@ set -euo pipefail
 prog=funcupdate
 REPO_URL="https://github.com/NullAngst/shell_functions.git"
 TMP_CLONE=""
+STAGE_DIR=""
 
 # shellcheck disable=SC2317,SC2329  # invoked via trap
 cleanup() {
     if [ -n "$TMP_CLONE" ] && [ -d "$TMP_CLONE" ]; then
         rm -rf -- "$TMP_CLONE"
+    fi
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        rm -rf -- "$STAGE_DIR"
     fi
 }
 
@@ -52,7 +56,7 @@ usage() {
 main() {
     local -a orig_args=("$@")
     local missing=() cmd
-    for cmd in git cp chmod ln rm rmdir mkdir mktemp readlink sed tee touch id; do
+    for cmd in git cp mv chmod ln rm rmdir mkdir mktemp readlink dirname sed tee touch id date; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
@@ -130,12 +134,32 @@ main() {
         die "the clone has no .sh files, the current deployment was left alone"
     fi
 
-    # Clear out the previous deployment first, so a script that was renamed
-    # or removed upstream doesn't leave a stale file or dead command behind.
+    # The new files are copied in full before the old ones go, so running out
+    # of disk space here can't leave you without the commands, this one
+    # included. The staging folder is on the same filesystem, which makes the
+    # moves further down plain renames.
+    # Root's umask can be 077, and other users have to be able to read these.
+    umask 022
+    mkdir -p -- "$lib_dir" "$bin_dir"
+    chmod 755 -- "$lib_dir"
+    STAGE_DIR="$(mktemp -d "$lib_dir/.new.XXXXXX")"
+    cp -- "${new_scripts[@]}" "$STAGE_DIR"/
+    chmod 755 -- "$STAGE_DIR"/*.sh
+    local -a new_files=("$STAGE_DIR"/*.sh)
+    local rc
+    for rc in zshrc bashrc; do
+        if [ -f "$TMP_CLONE/repo/$rc" ]; then
+            cp -- "$TMP_CLONE/repo/$rc" "$STAGE_DIR/$rc"
+            chmod 644 -- "$STAGE_DIR/$rc"
+            new_files+=("$STAGE_DIR/$rc")
+        fi
+    done
+
+    # Clear out the previous deployment, so a script that was renamed or
+    # removed upstream doesn't leave a stale file or dead command behind.
     # Only symlinks that point into the lib dir (or the old hyphenated one,
     # from before the rename) are touched.
     printf 'Removing previous deployment...\n'
-    mkdir -p -- "$lib_dir" "$bin_dir"
     local link target
     for link in "$bin_dir"/*; do
         [ -L "$link" ] || continue
@@ -155,15 +179,7 @@ main() {
     fi
 
     printf 'Deploying to %s...\n' "$lib_dir"
-    cp -- "${new_scripts[@]}" "$lib_dir"/
-    chmod 755 -- "$lib_dir"/*.sh
-    local rc
-    for rc in zshrc bashrc; do
-        if [ -f "$TMP_CLONE/repo/$rc" ]; then
-            cp -- "$TMP_CLONE/repo/$rc" "$lib_dir/$rc"
-            chmod 644 -- "$lib_dir/$rc"
-        fi
-    done
+    mv -f -- "${new_files[@]}" "$lib_dir"/
 
     # Most files expose one command named after the file. A file that exposes
     # several declares them in a "# COMMANDS: name1 name2" header line

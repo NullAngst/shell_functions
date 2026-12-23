@@ -13,6 +13,8 @@
 (return 0 2>/dev/null) && { printf 'moveav: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 # Directory listings below are globs: empty matches vanish, dotfiles count
 shopt -s nullglob dotglob
 
@@ -44,6 +46,20 @@ category_for() {
         mp4|mkv|avi|mov|wmv|flv|webm|m4v|mpg|mpeg|ts|m2ts|mts|3gp) printf 'videos' ;;
         mp3|wav|flac|m4a|ogg|oga|opus|aac|wma|aiff|aif|ape|wv) printf 'audio' ;;
     esac
+}
+
+# True for a .ts or .mts file that holds text: TypeScript source, not an MPEG
+# transport stream. Without file(1) there's no telling, so it counts as video.
+is_typescript() {
+    case "${1,,}" in
+        *.ts|*.mts) ;;
+        *) return 1 ;;
+    esac
+    command -v file >/dev/null 2>&1 || return 1
+    case "$(LC_ALL=C file -b --mime-type -- "$1" 2>/dev/null)" in
+        text/*|application/javascript) return 0 ;;
+    esac
+    return 1
 }
 
 # A path in dir that does not exist yet, based on name.
@@ -78,6 +94,9 @@ sort_dir() {
         name="${file##*/}"
         cat="$(category_for "$name")"
         [ -n "$cat" ] || continue
+        if is_typescript "$file"; then
+            continue
+        fi
         mkdir -p -- "$dir/$cat"
         dest="$(free_name "$dir/$cat" "$name")"
         mv -- "$file" "$dest"

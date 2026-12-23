@@ -26,6 +26,16 @@ set -euo pipefail
 shopt -s nullglob dotglob
 
 prog="${0##*/}"
+# The file being written, so an interrupted run doesn't leave half of one
+# behind. The next run would take it for a finished file and skip it.
+CUR_OUT=""
+
+# shellcheck disable=SC2317,SC2329  # invoked via trap
+cleanup() {
+    if [ -n "$CUR_OUT" ]; then
+        rm -f -- "$CUR_OUT"
+    fi
+}
 
 usage() {
     printf 'Usage: %s [-v] [-h] [--] <file_or_dir>\n' "$prog"
@@ -74,7 +84,7 @@ convert_file() {
     base="${base_name%.*}"
     out="$dir/$base.$format"
 
-    if [ -e "$out" ]; then
+    if [ -e "$out" ] || [ -L "$out" ]; then
         printf 'Skipping "%s": "%s" already exists.\n' "$file" "$out" >&2
         return 2
     fi
@@ -117,11 +127,14 @@ convert_file() {
     if [ "$format" = ogg ]; then
         extra=(-vn)
     fi
+    CUR_OUT="$out"
     if ! ffmpeg -nostdin -hide_banner -loglevel error -n -i "$file" "${extra[@]}" "${codec_args[@]}" "$out"; then
         printf '%s: ffmpeg failed converting "%s"\n' "$prog" "$file" >&2
         rm -f -- "$out"
+        CUR_OUT=""
         return 1
     fi
+    CUR_OUT=""
 
     printf 'Converted "%s" to "%s".\n' "$file" "$out"
     return 0
@@ -185,8 +198,12 @@ main() {
             ;;
     esac
 
-    if ! command -v ffmpeg >/dev/null 2>&1; then
-        printf '%s: missing required commands: ffmpeg\n' "$prog" >&2
+    local missing=() cmd
+    for cmd in ffmpeg dirname mkdir rm; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        printf '%s: missing required commands: %s\n' "$prog" "${missing[*]}" >&2
         exit 1
     fi
 
@@ -210,6 +227,12 @@ main() {
         exit 1
     fi
     target="$1"
+
+    # Without these, Ctrl+C only ended the file being converted: ffmpeg
+    # handles the signal itself and exits normally, so bash carries on with
+    # the next one
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM HUP
 
     if [ -d "$target" ]; then
         # A name starting with - could pass for an ffmpeg option

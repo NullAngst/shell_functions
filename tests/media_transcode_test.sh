@@ -21,7 +21,10 @@ set -euo pipefail
 here="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 base="$here/../media_transcode.sh"
 podv="$here/../media_transcode_podman.sh"
-[ -f "$base" ] && [ -f "$podv" ] || { printf 'media_transcode scripts not found next to tests/\n' >&2; exit 1; }
+if [ ! -f "$base" ] || [ ! -f "$podv" ]; then
+    printf 'media_transcode scripts not found next to tests/\n' >&2
+    exit 1
+fi
 
 # The list goes into a variable first: grep -q would stop reading early, and
 # with pipefail ffmpeg's SIGPIPE would count as a failure

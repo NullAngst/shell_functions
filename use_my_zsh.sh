@@ -21,6 +21,8 @@
 (return 0 2>/dev/null) && { printf 'use_my_zsh: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 
 prog=use_my_zsh
 ZSHRC_URL="https://raw.githubusercontent.com/NullAngst/shell_functions/main/zshrc"
@@ -169,18 +171,28 @@ register_shell() {
         return 0
     fi
     say "Adding $ZSH_PATH to /etc/shells"
+    # A file edited by hand can lack the newline at its end, and the new line
+    # would get glued onto the last one, breaking both. $( ) drops a trailing
+    # newline, so anything left over means it's missing.
+    if [ -s /etc/shells ] && [ -n "$(tail -c 1 /etc/shells)" ]; then
+        printf '\n' >> /etc/shells
+    fi
     printf '%s\n' "$ZSH_PATH" >> /etc/shells
 }
 
 # Install the zshrc for one account. Args: user
+#
+# The backup and the write run as that account, not as root. Its owner can
+# change what's in that folder at any moment, so root writing there could be
+# tricked: a .zshrc swapped for a symlink between two steps would have root
+# overwrite, or hand over, whatever file it points at.
 install_rc() {
-    local user="$1" home group dest stamp
+    local user="$1" home dest stamp step=0
     home="$(passwd_field "$user" 6)"
     if [ -z "$home" ] || [ ! -d "$home" ]; then
         warn "$user has no home directory, skipping their zshrc"
         return 1
     fi
-    group="$(id -gn -- "$user")" || { warn "cannot find the group of $user"; return 1; }
     dest="$home/.zshrc"
     stamp="$(date +%Y%m%d-%H%M%S)"
 
@@ -188,16 +200,21 @@ install_rc() {
         say "$dest is already up to date"
         return 0
     fi
-    # This runs with errexit suspended (it's called from an || list), so
-    # every step checks its own result
-    if [ -e "$dest" ] || [ -L "$dest" ]; then
-        mv -- "$dest" "$dest.bak-$stamp" || { warn "could not back up $dest, left it alone"; return 1; }
-        say "Backed up the old $dest to $dest.bak-$stamp"
-    fi
-    cp -- "$TMP_DIR/zshrc" "$dest" || { warn "could not write $dest"; return 1; }
-    chmod 644 -- "$dest" || { warn "could not set permissions on $dest"; return 1; }
-    chown -- "$user:$group" "$dest" || { warn "could not hand $dest to $user"; return 1; }
-    ok "Installed $dest"
+    # shellcheck disable=SC2016  # $1 and $2 are for the inner sh to expand
+    as_user "$user" sh -c '
+        umask 022
+        if [ -e "$1" ] || [ -L "$1" ]; then
+            mv -- "$1" "$2" || exit 3
+            printf "Backed up the old %s to %s\n" "$1" "$2"
+        fi
+        cat > "$1" || exit 4
+    ' sh "$dest" "$dest.bak-$stamp" < "$TMP_DIR/zshrc" || step=$?
+    case "$step" in
+        0) ok "Installed $dest" ;;
+        3) warn "could not back up $dest, left it alone"; return 1 ;;
+        4) warn "could not write $dest"; return 1 ;;
+        *) warn "could not install $dest as $user"; return 1 ;;
+    esac
 }
 
 # Make zsh the login shell of one account. Args: user
@@ -254,12 +271,19 @@ as_user() {
     local user="$1" home
     shift
     home="$(passwd_field "$user" 6)"
-    if have runuser; then
+    if [ "$user" = root ]; then
+        env HOME="$home" "$@"
+    elif have runuser; then
         runuser -u "$user" -- env HOME="$home" "$@"
     elif have sudo; then
         sudo -H -u "$user" -- "$@"
+    elif have su; then
+        # Alpine and other BusyBox systems have neither of the above. su takes
+        # one string to run, so the real command goes in as arguments to it.
+        # shellcheck disable=SC2016  # "$@" is for the inner sh to expand
+        su -s /bin/sh -c 'exec "$@"' -- "$user" sh env HOME="$home" "$@"
     else
-        warn "neither runuser nor sudo is available to run as $user"
+        warn "none of runuser, sudo and su is available to run as $user"
         return 1
     fi
 }
@@ -285,7 +309,7 @@ main() {
     ASSUME_YES=0
 
     local missing=() cmd
-    for cmd in getent cut cp mv chmod chown cmp grep id mktemp sed date; do
+    for cmd in getent cut cp mv rm cat chmod cmp grep id mktemp sed tail tr date dirname readlink; do
         have "$cmd" || missing+=("$cmd")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
@@ -321,8 +345,8 @@ main() {
 
     # Re-run through sudo by full path. "sudo use_my_zsh" can't work on
     # distros whose sudo secure_path leaves out /usr/local/bin (RHEL and its
-    # clones, for one), since sudo never finds the command there. sudo sets SUDO_USER, which is
-    # how "you" gets found below.
+    # clones, for one), since sudo never finds the command there. sudo sets
+    # SUDO_USER, which is how "you" gets found below.
     if [ "$(id -u)" -ne 0 ]; then
         have sudo || die "this changes login shells and /etc/shells, so it needs root, and sudo is missing. Run it as root with -u USER."
         local self
@@ -359,7 +383,7 @@ main() {
 
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/use_my_zsh.XXXXXX")"
     trap cleanup EXIT
-    trap 'exit 130' INT TERM
+    trap 'exit 130' INT TERM HUP
 
     fetch_zshrc "$theme"
     register_shell

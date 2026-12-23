@@ -28,6 +28,8 @@ if (return 0 2>/dev/null) && [ -z "${APPIMAGE_CONTAIN_LIB:-}" ]; then
 fi
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 
 prog=AppImageContain
 
@@ -98,7 +100,7 @@ warn() {
 
 check_deps() {
     local c missing=()
-    for c in bwrap od tr sed head readlink dirname id mkdir mv rm cp chmod find; do
+    for c in bwrap od tr sed readlink dirname id mkdir mv rm cp chmod find; do
         command -v "$c" >/dev/null 2>&1 || missing+=("$c")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
@@ -228,12 +230,19 @@ norm_value() {
 # reg_read NAME: load a container into the c_* variables. Returns 1 when
 # there's no such container, 2 when its file is broken.
 reg_read() {
-    local f key value
+    local f line key value
     f="$(reg_file "$1")"
     [ -f "$f" ] || return 1
     c_name="$1" c_dir="" c_profile=app c_net=on c_x11=on c_dbus=off c_menu=off
     c_shares=() c_envs=() c_args=()
-    while IFS='=' read -r key value; do
+    while IFS= read -r line || [ -n "$line" ]; do
+        # Split by hand. read with IFS='=' drops a = at the very end, so an
+        # empty variable (env=FOO=) made the container refuse to load, and
+        # an argument like --mode= lost its =
+        case "$line" in
+            *=*) key="${line%%=*}" value="${line#*=}" ;;
+            *) continue ;;
+        esac
         case "$key" in
             dir) c_dir="$value" ;;
             profile) c_profile="$(norm_value profile "$value")" || return 2 ;;
@@ -381,6 +390,19 @@ self_extract() {
     partial_work=""
 }
 
+# unsquash FILE OFFSET DEST: unsquashfs in a sandbox that sees the AppImage,
+# the folder DEST goes in, and no network. The image comes from someone you
+# don't trust, and unsquashfs has had bugs that let one write outside its
+# folder (CVE-2021-40153 and CVE-2021-41072, both fixed as of 4.5.1).
+unsquash() {
+    local file="$1" off="$2" dest="$3"
+    bw=(--clearenv --setenv PATH "$SANDBOX_PATH" --unshare-all --die-with-parent --new-session)
+    add_base_fs
+    bw+=(--proc /proc --dev /dev --tmpfs /tmp --ro-bind "$file" /image.AppImage
+         --bind "${dest%/*}" /out --chdir /)
+    bwrap "${bw[@]}" unsquashfs -no-progress -no-xattrs -o "$off" -d "/out/${dest##*/}" /image.AppImage >/dev/null
+}
+
 # extract_appimage FILE DEST: unpack FILE into DEST, which must not exist yet
 extract_appimage() {
     local file="$1" dest="$2" off=""
@@ -388,7 +410,7 @@ extract_appimage() {
     if command -v unsquashfs >/dev/null 2>&1; then
         if off="$(squashfs_offset "$file")"; then
             printf 'Unpacking with unsquashfs. Nothing from the AppImage runs.\n'
-            if ! unsquashfs -no-progress -no-xattrs -o "$off" -d "$dest" "$file" >/dev/null; then
+            if ! unsquash "$file" "$off" "$dest"; then
                 warn "unsquashfs failed, trying the AppImage's own extractor in a sandbox"
                 remove_tree "$dest"
                 off=""
@@ -418,7 +440,7 @@ desktop_key() {
     local f
     for f in "$1"/*.desktop; do
         [ -f "$f" ] || continue
-        sed -n "s/^$2=//p" "$f" | head -n 1
+        sed -n -e "/^$2=/{" -e "s/^$2=//p" -e q -e '}' "$f"
         return 0
     done
 }
@@ -621,12 +643,17 @@ build_sandbox() {
     fi
 
     add_base_fs
+    # $META is mounted read-only over itself, so the app can't swap anything in
+    # it for a symlink. check_meta looks before each run, but with one copy of
+    # the app already running, things could change between that look and the
+    # bind.
     bw+=(--ro-bind /sys /sys --proc /proc --dev /dev --tmpfs /dev/shm
          --tmpfs /tmp --tmpfs /run
          --dir /var --tmpfs /var/tmp
          --ro-bind-try /var/cache/fontconfig /var/cache/fontconfig
          --perms 0700 --dir "$rt"
          --bind "$c_dir" "$HOME"
+         --ro-bind "$c_dir/$META" "$HOME/$META"
          --bind "$c_dir/$META/app" "$APP_MOUNT"
          --chdir "$HOME")
 
@@ -710,11 +737,11 @@ build_sandbox() {
     done
 }
 
-# The app can write anywhere in its folder, $META included, and bwrap follows
-# symlinks in the paths it binds. A symlink put there on an earlier run would
-# show the app whatever it points at: machine-id pointing at ~/.ssh/id_ed25519
-# would make that key readable as /etc/machine-id. So only real folders and
-# files get bound.
+# bwrap follows symlinks in the paths it binds. One in $META would show the
+# app whatever it points at: machine-id pointing at ~/.ssh/id_ed25519 would
+# make that key readable as /etc/machine-id. $META is read-only inside, but
+# before 2026.12.23 the app could write to it, so something may still be
+# there from an earlier run. Only real folders and files get bound.
 check_meta() {
     local meta="$c_dir/$META" mid="$c_dir/$META/machine-id"
     if [ -L "$meta" ] || [ ! -d "$meta" ]; then
@@ -956,6 +983,9 @@ cmd_create() {
     if [ -e "$dir/$META/app" ] || [ -L "$dir/$META/app" ]; then
         die "$dir already holds a container. To put a new version in it, use $prog -u NAME FILE"
     fi
+    if [ -L "$dir/$META" ]; then
+        die "$dir/$META is a symlink. Remove it first, or give it another folder"
+    fi
     # Before unpacking, so a mistyped path stops it early
     for s in "$@"; do
         share_add "$s"
@@ -1140,6 +1170,8 @@ pick() {
             fi
             ;;
         *)
+            # Plain base 10, or $(( )) would read 08 as a broken octal number
+            p=$((10#$p))
             if [ "$p" -ge 1 ] && [ "$p" -le "${#names[@]}" ]; then
                 picked="${names[$((p - 1))]}"
                 return 0
@@ -1222,6 +1254,7 @@ edit_list() {
                 case "$n" in
                     ''|*[!0-9]*) printf 'Remove which one? Like d1.\n'; continue ;;
                 esac
+                n=$((10#$n))
                 if [ "$n" -lt 1 ] || [ "$n" -gt "${#items[@]}" ]; then
                     printf 'There is no %s.\n' "$n"
                     continue

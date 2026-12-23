@@ -124,6 +124,14 @@ autoload -Uz vcs_info
 zstyle ':vcs_info:git:*' formats " on ${PROMPT_FG_WHITE}%b${PROMPT_FG_NONE}"
 zstyle ':vcs_info:*' enable git
 
+# Git allows % in branch names, and the prompt would read "%F{red}" in one as a
+# color. zsh before 5.8.1 could even run a command hidden in one like that
+# (CVE-2021-45444). Doubled, a % is only a %.
+zstyle ':vcs_info:git*+set-message:*' hooks escape-percent
++vi-escape-percent() {
+  hook_com[branch]="${hook_com[branch]//\%/%%}"
+}
+
 # ------------------------------------------------------------------------------
 # --- Prompt
 # ------------------------------------------------------------------------------

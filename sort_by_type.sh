@@ -20,6 +20,8 @@
 (return 0 2>/dev/null) && { printf 'sort_by_type: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 
 prog=sort_by_type
 
@@ -87,7 +89,8 @@ category_for_mime() {
         audio/*) category=Audio ;;
         video/*) category=Video ;;
         image/*) category=Images ;;
-        text/* | application/json | application/xml | application/x-shellscript)
+        text/* | application/json | application/xml | application/x-shellscript | \
+        application/javascript)
             category=Text ;;
         application/zip | application/gzip | application/x-tar | \
         application/x-7z-compressed | application/x-xz | application/x-bzip2 | \
@@ -148,6 +151,8 @@ main() {
             exit 1
             ;;
     esac
+    # Plain base 10, or $(( )) would read 08 as a broken octal number
+    depth=$((10#$depth))
 
     if [ "$copy" -eq 1 ] && [ "$clean" -eq 1 ]; then
         printf '%s: -r does nothing with -c, nothing gets emptied\n' "$prog" >&2
@@ -224,6 +229,15 @@ main() {
         if [ -n "$ext" ]; then
             category_for_ext "$ext"
         fi
+        # .ts and .mts are also TypeScript, and only the contents can tell
+        case "$ext" in
+            ts | mts)
+                if [ "$have_file" -eq 1 ]; then
+                    category_for_mime "$f"
+                    [ "$category" = Text ] || category=Video
+                fi
+                ;;
+        esac
         if [ -z "$category" ]; then
             if [ "$have_file" -eq 1 ]; then
                 category_for_mime "$f"
