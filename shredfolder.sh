@@ -13,6 +13,8 @@
 (return 0 2>/dev/null) && { printf 'shredfolder: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 
 prog=shredfolder
 
@@ -33,8 +35,17 @@ need_cmds() {
     fi
 }
 
+# True when folder $1 is path $2, or holds it
+holds() {
+    [ "$1" != / ] || return 0
+    case "${2%/}/" in
+        "$1"/*) return 0 ;;
+    esac
+    return 1
+}
+
 main() {
-    need_cmds shred find rm
+    need_cmds shred find rm tr wc
 
     local opt
     while getopts ':h-:' opt; do
@@ -56,13 +67,13 @@ main() {
         exit 1
     fi
 
-    local target="${1%/}" response
-    [ -n "$target" ] || target="/"
+    # Every trailing slash goes, since "link//" would get past the symlink
+    # check below
+    local target="$1" abs home response linked
+    while [ "$target" != / ] && [ "${target%/}" != "$target" ]; do
+        target="${target%/}"
+    done
 
-    if [ "$target" = "/" ] || [ "$target" = "." ] || [ "$target" = ".." ]; then
-        printf '%s: refusing to shred "%s"\n' "$prog" "$target" >&2
-        exit 1
-    fi
     # A symlink to a directory would get the link removed and nothing shredded,
     # since find does not descend into a symlinked starting point.
     if [ -L "$target" ]; then
@@ -73,10 +84,26 @@ main() {
         printf '%s: "%s" not found or is not a directory\n' "$prog" "$target" >&2
         exit 1
     fi
+    # Checked on the real path, so "///", "../../.." and "foo/.." are caught
+    # as well: never /, never a folder you are in, never your home or a
+    # folder that holds it
+    abs="$(cd -P -- "$target" && pwd -P)" || exit 1
+    home="$(cd -P -- "${HOME:-/}" 2>/dev/null && pwd -P)" || home=""
+    if holds "$abs" "$(pwd -P)" || holds "$abs" "$home"; then
+        printf '%s: refusing to shred "%s" (%s)\n' "$prog" "$target" "$abs" >&2
+        exit 1
+    fi
     # find takes a leading - as an expression, so make such a name a path
     case "$target" in
         -*) target="./$target" ;;
     esac
+
+    # Every hard link is the same data on disk. rsync --link-dest backups are
+    # full of them, and shredding one snapshot would wipe the others too.
+    linked="$({ find "$target" -type f -links +1 -print0 || true; } | tr -dc '\000' | wc -c)"
+    if [ "$linked" -gt 0 ]; then
+        printf 'NOTE: %d file(s) in there have other names (hard links). Their contents get wiped everywhere.\n' "$linked"
+    fi
 
     printf 'Shred every file in folder "%s" and delete it? shred is not reliable on SSDs or copy-on-write filesystems (y/N): ' "$target"
     read -r response || response=""

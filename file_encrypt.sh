@@ -6,7 +6,8 @@
 #   file_encrypt [--] FILE          encrypt to FILE.gpg
 #   file_encrypt -D [--] FILE.gpg   decrypt to FILE (or FILE.decrypted)
 #
-# Never writes over an existing file. Asks before deleting the source.
+# Never writes over an existing file. Asks before deleting the source. A
+# decrypted file is only readable by you, whatever your umask says.
 
 # Strict mode and exit would leak into the calling shell, so refuse to be sourced.
 (return 0 2>/dev/null) && { printf 'file_encrypt: run this as a command, do not source it\n' >&2; return 1; }
@@ -47,6 +48,12 @@ cleanup() {
 
 ask_delete() {
     local what="$1" path="$2" choice
+    # Deleting a symlink leaves the file it points at right where it is, and
+    # "Deleted" would sound like the plain text is gone
+    if [ -L "$path" ]; then
+        printf '"%s" is a symlink. The %s it points at is still there, delete that yourself if you mean to.\n' "$path" "$what"
+        return 0
+    fi
     printf 'Delete the %s "%s"? [y/N]: ' "$what" "$path"
     read -r choice || choice=""
     case "$choice" in
@@ -60,8 +67,12 @@ ask_delete() {
 main() {
     local mode=encrypt file="" opt
 
-    if ! command -v gpg >/dev/null 2>&1; then
-        printf '%s: missing required commands: gpg\n' "$prog" >&2
+    local missing=() cmd
+    for cmd in gpg rm tty; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        printf '%s: missing required commands: %s\n' "$prog" "${missing[*]}" >&2
         exit 1
     fi
 
@@ -109,7 +120,7 @@ main() {
 
     if [ "$mode" = encrypt ]; then
         OUT_FILE="$file.gpg"
-        if [ -e "$OUT_FILE" ]; then
+        if [ -e "$OUT_FILE" ] || [ -L "$OUT_FILE" ]; then
             printf '%s: "%s" already exists, move it out of the way first\n' "$prog" "$OUT_FILE" >&2
             OUT_FILE=""
             exit 1
@@ -127,12 +138,13 @@ main() {
             *.gpg) OUT_FILE="${file%.gpg}" ;;
             *) OUT_FILE="$file.decrypted" ;;
         esac
-        if [ -e "$OUT_FILE" ]; then
+        if [ -e "$OUT_FILE" ] || [ -L "$OUT_FILE" ]; then
             printf '%s: "%s" already exists, move it out of the way first\n' "$prog" "$OUT_FILE" >&2
             OUT_FILE=""
             exit 1
         fi
         printf 'Decrypting %s...\n' "$file"
+        umask 077
         if ! gpg --decrypt -o "$OUT_FILE" -- "$file"; then
             printf '%s: decryption failed\n' "$prog" >&2
             exit 1

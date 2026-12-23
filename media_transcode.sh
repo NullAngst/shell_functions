@@ -16,11 +16,13 @@
 (return 0 2>/dev/null) && { printf 'media_transcode: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 
-readonly VERSION="13"
+readonly VERSION="14"
 readonly PROG=${0##*/}
 
-if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
     printf '%s\n' "$PROG: bash 4.4 or newer is required." >&2
     exit 1
 fi
@@ -2244,7 +2246,10 @@ process_one() {
     local src_dir=${src%/*} name=${src##*/} key
     local stem=${name%.*} rel_dir=""
     [[ $rel == */* ]] && rel_dir=${rel%/*}
-    key=$(path_key "$rel"); key=${key:0:8}
+    # From the full path, not the one inside the input dir: two runs on
+    # different libraries can share a temp dir, and with "Season 1/01.mkv" in
+    # both they would write to the same temp file
+    key=$(path_key "$src"); key=${key:0:8}
     local out_name="${stem}${OUTPUT_SUFFIX}.mkv"
     local final_dir=$src_dir
     [ -n "$OUTPUT_DIR" ] && final_dir="$OUTPUT_DIR${rel_dir:+/$rel_dir}"
@@ -2594,7 +2599,7 @@ print_header() {
     else
         printf '  Run log      : %s\n' "$RUN_LOG"
         printf '  Stop now     : kill %d  (same as Ctrl+C: removes the half-written file)\n' "$$"
-    printf '  Stop cleanly : kill -USR1 %d  (finishes the current file)\n' "$$"
+        printf '  Stop cleanly : kill -USR1 %d  (finishes the current file)\n' "$$"
     fi
     rule
 }

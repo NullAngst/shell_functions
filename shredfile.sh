@@ -22,8 +22,12 @@ usage() {
 }
 
 main() {
-    if ! command -v shred >/dev/null 2>&1; then
-        printf '%s: missing required commands: shred\n' "$prog" >&2
+    local missing=() cmd
+    for cmd in shred find; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        printf '%s: missing required commands: %s\n' "$prog" "${missing[*]}" >&2
         exit 1
     fi
 
@@ -59,7 +63,15 @@ main() {
         printf '%s: "%s" not found or is not a regular file\n' "$prog" "$target" >&2
         exit 1
     fi
+    # find takes a leading - as an expression, so make such a name a path
+    case "$target" in
+        -*) target="./$target" ;;
+    esac
 
+    # Every hard link is the same data on disk, so the other names lose it too
+    if [ -n "$(find "$target" -prune -links +1)" ]; then
+        printf 'NOTE: this file has other names (hard links). Their contents get wiped too.\n'
+    fi
     printf 'Shred file "%s"? shred is not reliable on SSDs or copy-on-write filesystems (y/N): ' "$target"
     read -r response || response=""
 

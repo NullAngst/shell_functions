@@ -245,6 +245,27 @@ reg_read broken || rc=$?
 same "a bad share line marks the file broken" "$rc" 2
 rm -f -- "$(reg_file broken)" "$(reg_file roundtrip)"
 
+# reg_write reads these globals
+# shellcheck disable=SC2034
+c_name=equals c_dir=/x/y c_shares=() c_envs=(EMPTY= A=b=) c_args=(--mode= plain)
+reg_write
+c_envs=() c_args=()
+rc=0
+reg_read equals || rc=$?
+same "an empty variable doesn't break the settings file" "$rc" 0
+same "a = at the very end survives" "${c_envs[*]} ${c_args[*]}" "EMPTY= A=b= --mode= plain"
+printf 'dir=/x\nnet=off' >"$(reg_file equals)"
+reg_read equals
+same "a last line with no newline counts" "$c_net" off
+rm -f -- "$(reg_file equals)"
+
+# pick reads names and sets picked
+# shellcheck disable=SC2034
+names=(one two three four five six seven eight nine)
+picked=""
+pick 08
+same "pick reads 08 as 8" "$picked" eight
+
 # ---------------------------------------------------------------- sandbox
 
 sandbox_ok=1
@@ -282,6 +303,9 @@ printf 'test_var=%s\n' "\$AIC_TEST_VAR"
 printf 'leak=%s\n' "\${AIC_LEAK:-}"
 printf 'interfaces=%s\n' "\$(tail -n +3 /proc/net/dev | wc -l | tr -d ' ')"
 printf 'machine_id=%s\n' "\$(cat /etc/machine-id 2>/dev/null)"
+if rm -f "\$HOME/.appimage_contain/machine-id" 2>/dev/null; then printf 'meta_write=yes\n'; else printf 'meta_write=no\n'; fi
+if mv "\$HOME/.appimage_contain" "\$HOME/moved" 2>/dev/null; then printf 'meta_move=yes\n'; else printf 'meta_move=no\n'; fi
+if touch /opt/app/written 2>/dev/null; then printf 'app_write=yes\n'; else printf 'app_write=no\n'; fi
 printf 'bus=%s\n' "\${DBUS_SESSION_BUS_ADDRESS:-}"
 if [ -n "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames >/dev/null 2>&1; then
     printf 'bus_works=yes\n'
@@ -339,6 +363,9 @@ EOF
     same "net off leaves only loopback" "$(value interfaces)" 1
     same "it gets its own machine-id" "$(value machine_id)" "$(cat "$game/.appimage_contain/machine-id")"
     same "no D-Bus with dbus=off" "$(value bus)" ""
+    same "it can't change anything in .appimage_contain" "$(value meta_write)" no
+    same "or move it out of the way" "$(value meta_move)" no
+    same "it can still write next to its own binary" "$(value app_write)" yes
     passes "a read-write share really changed on disk" test -e "$work/share_rw/new"
 
     rmdir -- "$work/share_ro_gone" 2>/dev/null || true
@@ -360,6 +387,11 @@ EOF
         *"inside=$HOME"*) ok "-s opens a shell inside" ;;
         *) bad "-s opens a shell inside" ;;
     esac
+
+    # Not an AppImage at all, so nothing can unpack it
+    fails "an unpacking that fails is reported" bash "$script" -u Fake "$work/text"
+    out="$(bash "$script" -r Fake </dev/null 2>&1)" || true
+    same "and leaves the old version in place" "$(value version)" 1
 
     passes "swap in version 2 with -u" bash "$script" -u Fake "$work/Fake-2.AppImage"
     out="$(bash "$script" -r Fake </dev/null 2>&1)" || true

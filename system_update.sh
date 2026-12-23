@@ -345,8 +345,11 @@ update_flatpak() {
         run_cmd flatpak uninstall --system --unused -y --noninteractive
     fi
 
-    # Per-user installs, for every regular account that has some
+    # Per-user installs, for every regular account that has some. The accounts
+    # are collected first: a command run inside the loop would share its stdin
+    # with the list, and one that reads stdin would swallow the rest of it.
     local username uid homedir shell
+    local -a users=()
     while IFS=: read -r username _ uid _ _ homedir shell; do
         case "$uid" in
             ''|*[!0-9]*) continue ;;
@@ -358,9 +361,12 @@ update_flatpak() {
             */nologin|*/false) continue ;;
         esac
         [ -d "$homedir/.local/share/flatpak" ] || continue
+        users+=("$username")
+    done < <(getent passwd || true)
+    for username in "${users[@]}"; do
         log "Updating Flatpak user installs for: $username"
         run_cmd as_user "$username" flatpak update --user -y --noninteractive
-    done < <(getent passwd || true)
+    done
 }
 
 main() {

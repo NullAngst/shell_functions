@@ -21,6 +21,8 @@
 (return 0 2>/dev/null) && { printf 'pw_manager: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 shopt -s nullglob
 
 # Settings and the known-vaults list. Files from the old pw-manager name
@@ -36,6 +38,8 @@ BACKUP_RETENTION_DAYS=7
 RAM_ONLY_STRICT="0"
 SECURE_TMP=""
 CSV_TMP=""
+# The new vault file while a save is writing it
+SAVE_TMP=""
 LOCK_DIR=""
 MASTER_PWD_1=""
 MASTER_PWD_2=""
@@ -47,8 +51,17 @@ STTY_CHANGED=0
 STTY_SAVED=""
 UI_STARTED=0
 
+# One index per entry: its file, and its cleaned title and username. Read once
+# by load_entries, so drawing the list doesn't go back to the files.
 ENTRIES=()
+ENTRY_TITLES=()
+ENTRY_USERS=()
+# 1 when the list on screen has to be filtered and sorted again
+LIST_STALE=1
+# The same three, filtered by the search and sorted by title
 DISPLAY_ENTRIES=()
+DISPLAY_TITLES=()
+DISPLAY_USERS=()
 SELECTED_INDEX=0
 SCROLL_OFFSET=0
 SEARCH_QUERY=""
@@ -158,6 +171,9 @@ cleanup() {
     scrub_master_pwds
     wipe_secure_tmp
     wipe_csv_tmp
+    if [ -n "$SAVE_TMP" ]; then
+        rm -f -- "$SAVE_TMP"
+    fi
     release_vault_lock
     # Only wipe the screen if the menus were drawn, so a startup error stays readable
     if [ "$UI_STARTED" -eq 1 ]; then
@@ -167,10 +183,25 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
+# Text that's safe to print, left in CLEAN. A variable rather than stdout,
+# since this runs for every entry in the vault and a subshell for each one
+# takes seconds in a big vault.
+# Tabs become spaces, since entry titles end up in tab-delimited sort keys.
+# Newlines are kept (notes can be multi-line); other control bytes go, and so
+# do U+0080 to U+009F (C2 80 to C2 9F in UTF-8), since some terminals take
+# U+009B for the start of an escape sequence.
+CLEAN=""
+clean_text() {
+    # Matched byte by byte, whatever the user's locale
+    local LC_ALL=C
+    CLEAN="${1//$'\t'/ }"
+    CLEAN="${CLEAN//[$'\001'-$'\010'$'\013'-$'\037'$'\177']/}"
+    CLEAN="${CLEAN//$'\302'[$'\200'-$'\237']/}"
+}
+
 sanitize_display() {
-    # Tabs become spaces, since entry titles end up in tab-delimited sort keys.
-    # Newlines are kept (notes can be multi-line); other control bytes go.
-    printf '%s' "$1" | tr '\t' ' ' | tr -d '\000-\010\013-\037\177'
+    clean_text "$1"
+    printf '%s' "$CLEAN"
 }
 
 usage() {
@@ -207,6 +238,22 @@ absolute_path() {
     esac
 }
 
+# The file a path really leads to. Saving puts a new file in place of the old
+# one, and for a symlink that would leave the link as a separate copy and the
+# real vault, in a synced folder say, without the change.
+real_file() {
+    local p="$1" link i=0
+    while [ -L "$p" ] && [ "$i" -lt 40 ]; do
+        link="$(readlink -- "$p")" || break
+        case "$link" in
+            /*) p="$link" ;;
+            *) p="$(dirname -- "$p")/$link" ;;
+        esac
+        i=$((i + 1))
+    done
+    printf '%s' "$p"
+}
+
 # Add a vault to the known-vaults list unless it's already there.
 remember_vault() {
     local path="$1" name i
@@ -226,7 +273,7 @@ remember_vault() {
 
 check_dependencies() {
     local missing=() dep
-    for dep in gpg tar gzip sed find mktemp tr awk cp mv chmod rm mkdir sleep; do
+    for dep in gpg tar gzip sed find sort mktemp tr awk cp mv chmod rm mkdir sleep date dd dirname readlink; do
         command -v "$dep" >/dev/null 2>&1 || missing+=("$dep")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
@@ -414,6 +461,12 @@ init_csv_tmp() {
 # ---------------------------------------------------------------------------
 # Locking
 # ---------------------------------------------------------------------------
+# True while a process exists. kill -0 also fails on a live process of
+# another user (a root session on the same vault, say), so /proc is asked too.
+pid_alive() {
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
+}
+
 acquire_vault_lock() {
     local vault="$1"
     local lock="$vault.lock" other_pid=""
@@ -427,7 +480,7 @@ acquire_vault_lock() {
     # A lock left by a process that no longer exists is stale
     if [ -f "$lock/pid" ]; then
         IFS= read -r other_pid < "$lock/pid" || true
-        if [[ "$other_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$other_pid" 2>/dev/null; then
+        if [[ "$other_pid" =~ ^[0-9]+$ ]] && ! pid_alive "$other_pid"; then
             rm -rf -- "$lock"
             if mkdir -- "$lock" 2>/dev/null; then
                 printf '%s\n' "$$" > "$lock/pid"
@@ -485,6 +538,7 @@ decrypt_vault() {
 encrypt_vault() {
     local vault="$1" type="$2" tmp_out saved=1
     tmp_out="$(mktemp "$vault.XXXXXX" 2>/dev/null)" || return 1
+    SAVE_TMP="$tmp_out"
 
     backup_vault "$vault" || true
 
@@ -506,14 +560,17 @@ encrypt_vault() {
 
     if [ "$saved" -ne 0 ] || [ ! -s "$tmp_out" ]; then
         rm -f -- "$tmp_out"
+        SAVE_TMP=""
         return 1
     fi
 
     chmod 600 -- "$tmp_out"
     if ! mv -f -- "$tmp_out" "$vault"; then
         rm -f -- "$tmp_out"
+        SAVE_TMP=""
         return 1
     fi
+    SAVE_TMP=""
     return 0
 }
 
@@ -588,7 +645,9 @@ copy_to_clipboard() {
     fi
     if printf '%s' "$data" | "${cmd[@]}"; then
         printf '%s copied to clipboard. Will clear in 45 seconds...\n' "$label"
-        ( sleep 45; printf '' | "${cmd[@]}" ) >/dev/null 2>&1 &
+        # Closing the terminal within those 45 seconds sends SIGHUP, which
+        # would end this and leave the password in the clipboard
+        ( trap '' HUP; scrub_master_pwds; data=""; sleep 45; printf '' | "${cmd[@]}" ) >/dev/null 2>&1 &
         CLIP_CLEAR_PID=$!
         disown "$CLIP_CLEAR_PID" 2>/dev/null || true
     else
@@ -622,39 +681,57 @@ new_entry_path() {
 }
 
 load_entries() {
+    local f title user
     ENTRIES=()
-    local f
+    ENTRY_TITLES=()
+    ENTRY_USERS=()
     # Only .txt: editors can leave backup or swap files next to an entry
     for f in "$SECURE_TMP"/*.txt; do
-        if [ -f "$f" ]; then
-            ENTRIES+=("$f")
-        fi
+        [ -f "$f" ] || continue
+        title=""
+        user=""
+        {
+            IFS= read -r title || true
+            IFS= read -r _ || true
+            IFS= read -r user || true
+        } < "$f"
+        ENTRIES+=("$f")
+        clean_text "$title"
+        ENTRY_TITLES+=("$CLEAN")
+        clean_text "$user"
+        ENTRY_USERS+=("$CLEAN")
     done
+    LIST_STALE=1
 }
 
 filter_entries() {
     local -a sort_keys=()
-    local entry domain user query hay path
-    query="$(printf '%s' "$SEARCH_QUERY" | tr '[:upper:]' '[:lower:]')"
-    for entry in "${ENTRIES[@]}"; do
-        domain="$(sed -n '1p' "$entry")"
+    local i hay query="${SEARCH_QUERY,,}"
+    for i in "${!ENTRIES[@]}"; do
         if [ -n "$query" ]; then
-            user="$(sed -n '3p' "$entry")"
-            hay="$(printf '%s %s' "$domain" "$user" | tr '[:upper:]' '[:lower:]')"
-            case "$hay" in
+            hay="${ENTRY_TITLES[i]} ${ENTRY_USERS[i]}"
+            case "${hay,,}" in
                 *"$query"*) ;;
                 *) continue ;;
             esac
         fi
-        sort_keys+=("$(sanitize_display "$domain")"$'\t'"$entry")
+        sort_keys+=("${ENTRY_TITLES[i]}"$'\t'"$i")
     done
 
     DISPLAY_ENTRIES=()
+    DISPLAY_TITLES=()
+    DISPLAY_USERS=()
     if [ "${#sort_keys[@]}" -gt 0 ]; then
-        while IFS=$'\t' read -r _ path; do
-            DISPLAY_ENTRIES+=("$path")
+        # Only the index is read back: with an empty title, read would skip
+        # the leading tab and hand over the wrong field
+        while IFS= read -r i; do
+            i="${i##*$'\t'}"
+            DISPLAY_ENTRIES+=("${ENTRIES[i]}")
+            DISPLAY_TITLES+=("${ENTRY_TITLES[i]}")
+            DISPLAY_USERS+=("${ENTRY_USERS[i]}")
         done < <(printf '%s\n' "${sort_keys[@]}" | sort -f)
     fi
+    LIST_STALE=0
 
     if [ "${#DISPLAY_ENTRIES[@]}" -eq 0 ]; then
         SELECTED_INDEX=0
@@ -671,7 +748,8 @@ add_entry() {
     read -r -p "Domain / Title: " domain || domain=""
     read -r -p "URL (optional): " url || url=""
     read -r -p "Username: " user || user=""
-    read -r -s -p "Password (leave blank to auto-generate): " pass || pass=""
+    # IFS= keeps spaces at either end, which read drops otherwise
+    IFS= read -r -s -p "Password (leave blank to auto-generate): " pass || pass=""
     printf '\n'
     read -r -p "Note: " note || note=""
 
@@ -705,6 +783,7 @@ add_entry() {
 # The variable may hold arguments too ("code -w"), so it's split on spaces.
 run_editor() {
     local -a ed=()
+    local tool
     if [ -n "${VISUAL:-}" ]; then
         read -r -a ed <<< "$VISUAL"
     elif [ -n "${EDITOR:-}" ]; then
@@ -714,6 +793,15 @@ run_editor() {
     else
         ed=(vi)
     fi
+    # vim keeps what you delete or change in ~/.viminfo, and can be set up to
+    # put swap, undo and backup files in a folder on disk. No part of an entry
+    # should end up there. vi is often vim under another name, so the name at
+    # the end of the symlinks is what counts.
+    tool="$(real_file "$(command -v -- "${ed[0]}" || printf '%s' "${ed[0]}")")"
+    case "${tool##*/}" in
+        vim|vim.*|nvim|gvim)
+            ed+=(-n -i NONE -c 'silent! set noundofile nobackup nowritebackup') ;;
+    esac
     "${ed[@]}" "$1"
 }
 
@@ -775,12 +863,19 @@ view_entry() {
 }
 
 vault_tui() {
-    local term_lines max_visible end_idx i file domain user display_text key seq confirm
+    local term_lines max_visible end_idx i mark key seq confirm
+    # Nothing carries over from a vault opened earlier: an old search would
+    # hide entries in this one
+    SEARCH_QUERY=""
+    SELECTED_INDEX=0
+    SCROLL_OFFSET=0
     term civis
     load_entries
 
     while true; do
-        filter_entries
+        if [ "$LIST_STALE" -eq 1 ]; then
+            filter_entries
+        fi
         clear_screen
 
         term_lines="$(tput lines 2>/dev/null || printf '24')"
@@ -813,15 +908,11 @@ vault_tui() {
             fi
 
             for (( i = SCROLL_OFFSET; i <= end_idx; i++ )); do
-                file="${DISPLAY_ENTRIES[$i]}"
-                domain="$(sanitize_display "$(sed -n '1p' "$file")")"
-                user="$(sanitize_display "$(sed -n '3p' "$file")")"
-                display_text="$(printf '%-25s | %s' "${domain:0:25}" "${user:0:25}")"
+                mark=" "
                 if [ "$i" -eq "$SELECTED_INDEX" ]; then
-                    printf '> %s\n' "$display_text"
-                else
-                    printf '  %s\n' "$display_text"
+                    mark=">"
                 fi
+                printf '%s %-25s | %s\n' "$mark" "${DISPLAY_TITLES[$i]:0:25}" "${DISPLAY_USERS[$i]:0:25}"
             done
         fi
 
@@ -849,6 +940,7 @@ vault_tui() {
                 read -r -p "Search query: " SEARCH_QUERY || SEARCH_QUERY=""
                 SELECTED_INDEX=0
                 SCROLL_OFFSET=0
+                LIST_STALE=1
                 term civis
                 ;;
             "$ESC")
@@ -886,6 +978,8 @@ vault_tui() {
             "")
                 if [ "${#DISPLAY_ENTRIES[@]}" -gt 0 ]; then
                     view_entry "${DISPLAY_ENTRIES[$SELECTED_INDEX]}"
+                    # It may have been edited or deleted in there
+                    load_entries
                 fi
                 ;;
         esac
@@ -896,10 +990,13 @@ vault_tui() {
 # ---------------------------------------------------------------------------
 # CSV import / export (python3's csv module does the quoting rules)
 # ---------------------------------------------------------------------------
+# -I keeps Python from importing modules out of the current folder. Without it,
+# a csv.py in whatever folder pw_manager was started from would run, with the
+# whole vault in reach.
 csv_import_entries() {
     local src_csv="$1" dest_dir="$2"
 
-    PWMAN_SRC_CSV="$src_csv" PWMAN_DEST_DIR="$dest_dir" python3 - <<'PYEOF'
+    PWMAN_SRC_CSV="$src_csv" PWMAN_DEST_DIR="$dest_dir" python3 -I - <<'PYEOF'
 import csv
 import os
 import re
@@ -909,7 +1006,7 @@ import time
 src = os.environ["PWMAN_SRC_CSV"]
 dest = os.environ["PWMAN_DEST_DIR"]
 
-CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]')
 
 
 def norm(row):
@@ -991,7 +1088,7 @@ PYEOF
 csv_export_entries() {
     local src_dir="$1" dest_csv="$2" fmt="$3"
 
-    PWMAN_SRC_DIR="$src_dir" PWMAN_DEST_CSV="$dest_csv" PWMAN_FMT="$fmt" python3 - <<'PYEOF'
+    PWMAN_SRC_DIR="$src_dir" PWMAN_DEST_CSV="$dest_csv" PWMAN_FMT="$fmt" python3 -I - <<'PYEOF'
 import csv
 import datetime
 import glob
@@ -1114,7 +1211,7 @@ prompt_new_vault() {
 }
 
 export_csv_menu() {
-    local vault_path fmt_choice fmt out_path ow csv_pwd1 csv_pwd2 plain_csv result
+    local vault_path real_path fmt_choice fmt out_path ow csv_pwd1 csv_pwd2 plain_csv result
     clear_screen
     if ! command -v python3 >/dev/null 2>&1; then
         printf "CSV export requires python3, which isn't installed.\n"
@@ -1135,8 +1232,10 @@ export_csv_menu() {
         return 0
     fi
 
-    if ! acquire_vault_lock "$vault_path"; then
-        print_lock_held "$vault_path"
+    # The type goes by the name you typed, the lock by the real file
+    real_path="$(real_file "$vault_path")"
+    if ! acquire_vault_lock "$real_path"; then
+        print_lock_held "$real_path"
         sleep 3
         return 0
     fi
@@ -1144,7 +1243,7 @@ export_csv_menu() {
     prompt_vault_passwords "$vault_path"
 
     printf 'Decrypting...\n'
-    if ! decrypt_vault "$vault_path" "$CURRENT_VAULT_TYPE"; then
+    if ! decrypt_vault "$real_path" "$CURRENT_VAULT_TYPE"; then
         printf 'Decryption failed! Wrong password or corrupted file.\n'
         release_vault_lock
         scrub_master_pwds
@@ -1168,6 +1267,12 @@ export_csv_menu() {
         sleep 1
         return 0
     fi
+    if [ "$out_path" -ef "$real_path" ]; then
+        printf 'That is the vault itself. Pick another path for the export.\n'
+        wipe_secure_tmp; release_vault_lock; scrub_master_pwds
+        sleep 2
+        return 0
+    fi
     if [ -e "$out_path" ]; then
         read -r -p "File already exists. Overwrite? (y/N): " ow || ow=""
         case "$ow" in
@@ -1181,9 +1286,11 @@ export_csv_menu() {
         esac
     fi
 
-    read -r -s -p "Set a password to encrypt the exported CSV: " csv_pwd1 || csv_pwd1=""
+    # IFS= keeps spaces at either end. Without it they're dropped here, and the
+    # password as typed then doesn't open the file with plain gpg
+    IFS= read -r -s -p "Set a password to encrypt the exported CSV: " csv_pwd1 || csv_pwd1=""
     printf '\n'
-    read -r -s -p "Confirm password: " csv_pwd2 || csv_pwd2=""
+    IFS= read -r -s -p "Confirm password: " csv_pwd2 || csv_pwd2=""
     printf '\n'
     if [ "$csv_pwd1" != "$csv_pwd2" ] || [ -z "$csv_pwd1" ]; then
         printf 'Passwords did not match (or were empty). Aborting export.\n'
@@ -1245,7 +1352,7 @@ import_csv_menu() {
         return 0
     fi
 
-    read -r -s -p "Password to decrypt this CSV file: " csv_pwd || csv_pwd=""
+    IFS= read -r -s -p "Password to decrypt this CSV file: " csv_pwd || csv_pwd=""
     printf '\n'
 
     printf 'Import into:\n1) A new vault\n2) An existing vault\n'
@@ -1270,15 +1377,17 @@ import_csv_menu() {
             sleep 2
             return 0
         fi
-        if ! acquire_vault_lock "$vault_path"; then
-            print_lock_held "$vault_path"
+        # Absolute, since it goes on the known-vaults list
+        vault_path="$(absolute_path "$vault_path")"
+        CURRENT_VAULT="$(real_file "$vault_path")"
+        if ! acquire_vault_lock "$CURRENT_VAULT"; then
+            print_lock_held "$CURRENT_VAULT"
             wipe_csv_tmp
             sleep 3
             return 0
         fi
 
-        CURRENT_VAULT="$vault_path"
-        prompt_vault_passwords "$CURRENT_VAULT"
+        prompt_vault_passwords "$vault_path"
 
         printf 'Decrypting...\n'
         if ! decrypt_vault "$CURRENT_VAULT" "$CURRENT_VAULT_TYPE"; then
@@ -1299,6 +1408,7 @@ import_csv_menu() {
             sleep 3
             return 0
         fi
+        vault_path="$CURRENT_VAULT"
         if ! init_secure_env; then
             release_vault_lock; scrub_master_pwds; wipe_csv_tmp
             sleep 2
@@ -1325,7 +1435,7 @@ import_csv_menu() {
     vault_tui
     # A new vault only exists on disk if it was saved from the TUI
     if [ -f "$CURRENT_VAULT" ]; then
-        remember_vault "$CURRENT_VAULT"
+        remember_vault "$vault_path"
     fi
     release_vault_lock
     wipe_secure_tmp
@@ -1450,7 +1560,8 @@ select_vault_menu() {
 }
 
 open_vault() {
-    CURRENT_VAULT="$1"
+    # The type goes by the name on the list, the rest by the real file
+    CURRENT_VAULT="$(real_file "$1")"
 
     if ! acquire_vault_lock "$CURRENT_VAULT"; then
         print_lock_held "$CURRENT_VAULT"
@@ -1464,17 +1575,14 @@ open_vault() {
         return 0
     fi
 
-    if [[ "$CURRENT_VAULT" == *.gpg2 ]]; then
+    if [[ "$1" == *.gpg2 ]]; then
         printf 'Two-layer encrypted vault detected.\n'
     fi
-    prompt_vault_passwords "$CURRENT_VAULT"
+    prompt_vault_passwords "$1"
 
     printf 'Decrypting...\n'
     if decrypt_vault "$CURRENT_VAULT" "$CURRENT_VAULT_TYPE"; then
         migrate_vault_schema
-        SEARCH_QUERY=""
-        SELECTED_INDEX=0
-        SCROLL_OFFSET=0
         vault_tui
         release_vault_lock
         wipe_secure_tmp

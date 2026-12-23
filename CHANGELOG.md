@@ -1,6 +1,52 @@
-# Changes
+# Changelog
 
-2026.12.20 - Bug fixes
+Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
+
+## 2026.12.23 - Security patches, bug fixes, faster unpack and pw_manager
+
+* BREAKING: `scrmgr resume` and `scrmgr kill` take the whole session name. screen matches the start of a name, so with no session called `web`, `scrmgr kill web` killed `webserver`. If two sessions share a name, use the `PID.NAME` from `scrmgr list`.
+* BREAKING: ripcd names a few albums differently. Dots at the front of an artist's folder go, since they hid it, a name made only of characters a file can't have becomes `_`, and long names get cut (artist and album to 100 bytes, tracks to 200). A half-finished rip of one of those starts over instead of resuming.
+* SECURITY: ffile and pw_manager ran Python files from the current folder. Running `ffile suspicious_file` in a folder that also held a `collections.py` ran that file. In pw_manager it was `csv.py`, during CSV import or export, with the open vault in reach.
+* SECURITY: unpack could write outside the folder it was working in. An archive holding a symlink `x` that leads nowhere and a file `x.gz` got the contents of `x.gz` written to wherever `x` pointed.
+* SECURITY: use_my_zsh writes the zshrc as the account it's for, not as root. The owner of the home folder could swap `.zshrc` for a symlink at the right moment and have root overwrite, or hand over, the file it pointed at.
+* SECURITY: AppImageContain mounts the app's `.appimage_contain` folder read-only inside the sandbox. The checks from 2026.12.17 look for swapped symlinks before a run, but a copy that was already running could still swap one in after the check.
+* SECURITY: AppImageContain runs `unsquashfs` in a sandbox too. Versions before 4.5.1 can be made to write outside the folder they unpack into (CVE-2021-40153, CVE-2021-41072).
+* SECURITY: file_encrypt makes decrypted files readable only by you. They got your default permissions before, which on most systems let other users read them too.
+* SECURITY: pw_manager opens vim with its viminfo, swap, undo and backup files off. Deleting or changing a password line in vim saved it to `~/.viminfo` in plain text.
+* SECURITY: decode, ffile and pw_manager filter U+009B and the other C1 control characters on a terminal. Some terminals act on them like an escape sequence.
+* SECURITY: ripcd downloads cover art over https. The Cover Art Archive lists its images with http links.
+* SECURITY: zshrc doubles a `%` in a branch name. The prompt read `%F{red}` in one as a color, and zsh before 5.8.1 could run a command hidden that way (CVE-2021-45444).
+* Fixed vmv deleting a file that was moved to where it already was, like `vmv file .` in the file's own folder. rsync before 3.2.6 removes the source, which was the only copy. vmv now refuses.
+* Fixed shredfolder accepting `///`, `../..`, `link//` and your home folder. It checks the real path now, and refuses `/`, your home, any folder holding it, and any folder you're in.
+* Fixed folder_encrypt extracting over an existing folder with an accented name in the C locale, which overwrote the files in it. It unpacks into a temp folder first now, so a failed decrypt leaves nothing behind either.
+* Fixed an exported `CDPATH` sending moveav, sort_by_type and others to a different folder with the same name.
+* Fixed `cleandir -r` breaking git repos. It removed empty folders inside `.git`, and git needs some of them.
+* Fixed pw_manager saving over a symlink. Opening a vault through one and saving left the real vault without the change and put a separate copy in place of the link.
+* Fixed pw_manager treating a vault as free when another user's process had it open.
+* Fixed pw_manager dropping spaces at the start and end of entry and CSV passwords, showing an old search in a freshly imported vault, and keeping the password in the clipboard when the terminal was closed within 45 seconds.
+* Fixed funcupdate removing the old scripts before the new ones were copied. A full disk left you with no commands, funcupdate included. It also sets permissions other users can read, whatever root's umask is.
+* Fixed Ctrl+C in 2mp3, 2flac and 2ogg. It only stopped the current file and went on with the next. Killing one left a half-written file, which the next run skipped as finished.
+* Fixed ripcd failing every FLAC track when the cover art download returned an error page.
+* Fixed ripcd stopping when you typed `08` or `09` for a disc, track or release, and `sort_by_type -d 08` doing the same.
+* Fixed AppImageContain refusing to start a container after `env+=NAME=` with nothing after the `=`, and dropping the `=` from an argument like `--mode=`.
+* Fixed media_transcode and media_transcode_podman using the same temp file for `Season 1/01.mkv` in two libraries, when two runs shared a temp dir. Both are version 14.
+* Fixed vcp, vmv and unpack failing on names with a colon, like `Live: 1999.flac`. rsync and tar took the first part for another computer.
+* Fixed system_update skipping users' Flatpaks after the first user, if anything it ran read from standard input.
+* Fixed use_my_zsh joining two lines in `/etc/shells` when the last one had no line break.
+* Fixed moveav and sort_by_type treating TypeScript files as video. They look inside `.ts` and `.mts` files now, if `file` is installed.
+* Fixed file_encrypt saying a file was deleted when you gave it a symlink. The real file was still there.
+* Fixed decode mangling text with a lone `%`, and showing nothing for hex or binary spread over lines.
+* Fixed cleandir doing nothing when given a symlink to a folder.
+* Fixed the bash prompt not showing the branch in a new repo with no commits.
+* Changed unpack to stop starting a process for every file it looks at. In testing, an archive with 20,000 files in it went from 11 seconds to 0.8.
+* Changed pw_manager to read each entry once. In testing with 400 entries, every key press took 1.5 to 2.5 seconds, and now takes about a hundredth of one.
+* Changed shredfile and shredfolder to warn when a file has other names (hard links), since those lose their contents too.
+* Added `tests/small_tools_test.sh` and `tests/functions_test.sh`, 110 checks for the fixes above. 56 of them fail on the old scripts. CI runs both, and checks the rc files.
+* Changed `changes.md` to `CHANGELOG.md`, in the Better Changelogs format. Every old entry is still here.
+
+Why: A second line-by-line review of the whole repo. Several of these lost files or ran code from the folder you were in, and none of the smaller scripts had any tests. Nearly all were reproduced before being fixed. The exceptions come from reading the code: the two timing attacks (use_my_zsh and AppImageContain), and the holes in older versions of zsh and unsquashfs.
+
+## 2026.12.20 - Bug fixes
 
 * bashrc, zshrc: `sudo system_update` (or `sudo funcupdate`, `sudo ufw_tui`, `sudo use_my_zsh`, or any of these scripts) works on distros whose sudo `secure_path` leaves out `/usr/local/bin` and `~/.local/bin`. A small `sudo` function hands sudo the full path when the command is a symlink into a shell_functions folder. Anything else, a path, or a command after an option like `-u` goes to sudo untouched
 * That also covers a machine still running copies from before the scripts asked sudo themselves, which say "this must be run as root" and can't be reached through sudo
@@ -8,9 +54,9 @@
 * README: covers the stale per-user install, the "this must be run as root" message from old copies, and copying the new rc file over your own
 * `tests/sudo_wrapper_test.sh`: checks the wrapper in interactive bash and zsh with a fake install and a fake sudo. Four of its cases fail on the old rc files. CI runs it
 
-Reasons for changes: `sudo system_update` still failed with "command not found" on a machine with an older install. The scripts' own fix only helps once they're updated, and typing sudo first is habit, so the shell now handles it.
+Why: `sudo system_update` still failed with "command not found" on a machine with an older install. The scripts' own fix only helps once they're updated, and typing sudo first is habit, so the shell now handles it.
 
-2026.12.17 - Security patches
+## 2026.12.17 - Security patches
 
 * AppImageContain: a sandboxed app could read any file you can read, from its second run on. Its home is the container folder, so it can write to `.appimage_contain/` inside it, and bwrap follows symlinks in the paths it binds. An app that swapped `machine-id` for a symlink to, say, `~/.ssh/id_ed25519` got that key as `/etc/machine-id` on the next run. Swapping the `app` folder or `.appimage_contain` itself for a symlink worked the same way
 * AppImageContain: before binding, a `.appimage_contain` or `app` that is a symlink now stops the run with a message, and a `machine-id` that isn't a plain file is replaced with a new one. Writing a new `machine-id` removes whatever is there first, so a dangling symlink can't redirect the write outside the folder
@@ -21,9 +67,9 @@ Reasons for changes: `sudo system_update` still failed with "command not found" 
 * ripcd: "Start over" lost `-v`, and failed when the file had no executable bit. It now runs the script through bash with the original flags
 * pw_manager: on exit it turned flow control on, even for a shell that had it off for its own Ctrl+S. It now puts the terminal back the way it was
 
-Reasons for changes: a full review of the repo. The AppImageContain hole defeats the point of the sandbox, and it was confirmed by having a test app read a file outside its folder. The rest were reproduced before fixing.
+Why: A full review of the repo. The AppImageContain hole defeats the point of the sandbox, and it was confirmed by having a test app read a file outside its folder. The rest were reproduced before fixing.
 
-2026.12.17 - Bug fixes
+## 2026.12.17 - Bug fixes
 
 * funcupdate, system_update, ufw_tui, use_my_zsh: started as a regular user, they now re-run themselves through sudo by full path and pass their arguments along. Before, funcupdate said "Run it with sudo", and `sudo funcupdate` then failed with `command not found` on distros whose sudo `secure_path` leaves out `/usr/local/bin`, like RHEL and its clones. The only way through was `sudo su`
 * If sudo isn't installed, each one says so and stops, as before
@@ -31,9 +77,9 @@ Reasons for changes: a full review of the repo. The AppImageContain hole defeats
 * Usage lines, funchelp and the README say to run them without `sudo`. The README covers running an older funcupdate once by full path: `sudo /usr/local/bin/funcupdate`
 * `tests/sudo_reexec_test.sh`: checks all four hand sudo the right command with a fake id and a fake sudo, and that `funcupdate -u` never asks for root. CI runs it
 
-Reasons for changes: on those systems the error message pointed at a command that could not work, so updating needed a root shell.
+Why: On those systems the error message pointed at a command that could not work, so updating needed a root shell.
 
-2026.12.13 - New features
+## 2026.12.13 - New features
 
 * media_transcode, media_transcode_podman 13: profiles can be listed, shown, edited and deleted from the script
 * `--list-profiles` prints each profile and the folder it scans
@@ -48,17 +94,17 @@ Reasons for changes: on those systems the error message pointed at a command tha
 * `kill <pid>` now stops a run within seconds, like Ctrl+C. Encodes run in the background with the progress meter on a FIFO, so signals reach the script's handlers at once instead of after the whole file (99 seconds against 6 in testing). The header shows the command next to "Stop now"
 * `tests/media_transcode_test.sh`: 48 checks with real encodes on generated clips, for both scripts (the podman one through a stand-in podman that refuses unmounted paths): languages, early give-up, HDR tags, kill, profile commands, old flags, dry runs. CI installs ffmpeg and runs it
 
-Reasons for changes: changing one setting in a profile meant reloading it, saving it again under the same name with a dry run, or editing the .conf file by hand, and none of it showed what had changed. Blu-ray rips carried up to 11 audio and 17 subtitle tracks, most of them not wanted. A 4K AV1 file ran for about half an hour before the size check stopped it. A plain kill waited for the current movie to finish. And until now nothing tested media_transcode beyond shellcheck.
+Why: Changing one setting in a profile meant reloading it, saving it again under the same name with a dry run, or editing the .conf file by hand, and none of it showed what had changed. Blu-ray rips carried up to 11 audio and 17 subtitle tracks, most of them not wanted. A 4K AV1 file ran for about half an hour before the size check stopped it. A plain kill waited for the current movie to finish. And until now nothing tested media_transcode beyond shellcheck.
 
-2026.12.12 - Bug fixes
+## 2026.12.12 - Bug fixes
 
 * media_transcode, media_transcode_podman: GPU decode works again with ffmpeg 7.1 and newer. Those versions treat `-colorspace` and `-color_range` as something the filter chain must deliver. With frames still on the GPU after scale_vaapi or scale_cuda, ffmpeg inserted a converter that can't run there ("Impossible to convert between the formats supported by the filter 'Parsed_scale_vaapi_0' and the filter 'auto_scale_0'"), so every file fell back to CPU decode. The filter chain now ends with `setparams` carrying the same values, which declares them without converting
 * media_transcode, media_transcode_podman: when libplacebo fails its start-up test both ways, the warning gives both reasons (on its own, and with ffmpeg's Vulkan device)
 * media_transcode_podman_README.md: no longer claims the Vulkan device path makes libplacebo work in the linuxserver image. Its libplacebo (7.360.1) is older than API 365, which the image's ffmpeg needs before it can share its device, so HDR goes through zscale until the image updates libplacebo. Troubleshooting covers that and the GPU decode error
 
-Reasons for changes: the first run on real hardware showed every file falling back to CPU decode, and libplacebo failing in the image for a second reason the first fix didn't cover.
+Why: The first run on real hardware showed every file falling back to CPU decode, and libplacebo failing in the image for a second reason the first fix didn't cover.
 
-2026.12.12 - Backend overhaul
+## 2026.12.12 - Backend overhaul
 
 * New script `media_transcode_podman`: media_transcode with ffmpeg and ffprobe run from a podman image (`lscr.io/linuxserver/ffmpeg:latest` by default). For distros whose ffmpeg or Mesa leave out HEVC, like openSUSE, so AMD and Intel GPU encoding works without third-party repos or compiling
 * Each call in it is a throwaway `podman run --rm` with no network, `/dev/dri` passed in with the user's groups, and only the input, output, archive, temp and in-progress folders mounted at the same paths. The image's entrypoint is skipped, since it prints to stdout and switches users by file owner
@@ -69,8 +115,9 @@ Reasons for changes: the first run on real hardware showed every file falling ba
 * Both scripts: `--tonemap-curve auto` on libplacebo now means bt.2390. libplacebo's own default put HDR reference white at about 66% of SDR white in testing, bt.2390 at about 85%
 * Both scripts: when GPU decode fails and the CPU retry works, the run prints ffmpeg's reason, writes it to the run log, and keeps the ffmpeg log as `..._gpu_decode_failed.log`. Before, the reason was thrown away
 
-Reasons for changes: on openSUSE, AMD GPU encoding needed an ffmpeg and Mesa from somewhere else, and a podman image is the one source that needs no third-party repo, compiling or distrobox. Keeping it as its own script leaves media_transcode free of podman. A test run in the container showed libplacebo failing to load Vulkan, which would have sent every UHD HDR file through slow CPU tone mapping, and GPU decode failing with no way to see why.
-2026.12.11 - AppImageContain features, tests and CI
+Why: On openSUSE, AMD GPU encoding needed an ffmpeg and Mesa from somewhere else, and a podman image is the one source that needs no third-party repo, compiling or distrobox. Keeping it as its own script leaves media_transcode free of podman. A test run in the container showed libplacebo failing to load Vulkan, which would have sent every UHD HDR file through slow CPU tone mapping, and GPU decode failing with no way to see why.
+
+## 2026.12.11 - AppImageContain features, tests and CI
 
 * AppImageContain: shared folders and files with `share+=PATH[:rw]` (read-only unless `:rw`), `share-=PATH` and `share=`, or `-S` when making a container. They show up at the same path as outside, and a missing one is skipped with a warning
 * AppImageContain: per-container environment variables (`env+=KEY=VALUE`) and app arguments (`arg+=ARG`), applied on every launch and from menu entries
@@ -80,9 +127,9 @@ Reasons for changes: on openSUSE, AMD GPU encoding needed an ffmpeg and Mesa fro
 * tests/appimage_contain_test.sh: unit tests for the ELF reading, names, settings, the folder-safety check and the settings file, plus real sandbox runs of a fake AppImage that check what it can and can't see
 * GitHub Actions: a Checks workflow runs shellcheck on every script and runs the tests on pushes to main and pull requests. It builds and releases nothing
 
-Reasons for changes: using it on real games showed a disc image had to be copied into every container, Wayland and Electron settings had to be typed on every launch, and the screen could lock during controller-only play. The repo had no automated checks, and the first test run found the `/` bug.
+Why: Using it on real games showed a disc image had to be copied into every container, Wayland and Electron settings had to be typed on every launch, and the screen could lock during controller-only play. The repo had no automated checks, and the first test run found the `/` bug.
 
-2026.12.11 - New command: AppImageContain
+## 2026.12.11 - New command, AppImageContain
 
 * AppImageContain: runs AppImages in a bubblewrap sandbox that sees one folder of yours, which becomes the app's home
 * Unpacks with unsquashfs at the offset the AppImage runtime uses, so nothing from the AppImage runs on the host. Without unsquashfs, or for non-squashfs AppImages, the AppImage's own extractor runs in a sandbox with no network
@@ -93,9 +140,9 @@ Reasons for changes: using it on real games showed a disc image had to be copied
 * Each container gets its own machine-id, a cleared environment and no D-Bus
 * funchelp, README and maintenance.md list the new command
 
-Reasons for changes: an AppImage runs as you with your whole home folder open to it. Games from small projects get run without anyone auditing them, so now they get a folder of their own and nothing else.
+Why: An AppImage runs as you with your whole home folder open to it. Games from small projects get run without anyone auditing them, so now they get a folder of their own and nothing else.
 
-2026.12.10 - media_transcode UX overhaul
+## 2026.12.10 - media_transcode UX overhaul
 
 * media_transcode 12: options renamed so each says what it does. `--input-dir`, `--larger-than`, `--max-height`, `--bit-depth`, `--give-up-at`, `--output-dir`, `--output-suffix`, `--originals keep|archive|delete`, `--archive-dir`, `--temp-dir`, `--in-progress-dir`, `--gpu-decode`. The README has the full old-to-new table
 * Every flag is now its profile key with dashes (`--max-height` is `MAX_HEIGHT`), and every key has a flag. `--x265-preset`, `--x265-params`, `--nvenc-preset` and `--extensions` are new flags; before, those needed `--set`
@@ -111,9 +158,9 @@ Reasons for changes: an AppImage runs as you with your whole home folder open to
 * The Ctrl+C and error cleanup now share one function, so they can't drift apart
 * HDR on the zscale backend: `--tonemap-curve auto` now means mobius instead of hable. Measured on a 1000-nit master, hable put HDR reference white (203 nits) at 76% of SDR white and 100 nits at 62%, which is why converted files looked dim. Mobius puts them at 92% and 84%. `--tonemap-curve hable` still gets the old look, with more highlight detail. libplacebo's `auto` is unchanged
 
-Reasons for changes: the old option names were too much alike to use without the help open (`--min-size` vs `--max-ratio`, `--scratch` vs `--wip`, `--archive` vs `ORIGINALS=move`), and flag names didn't match profile keys. The partial-copy bug could strand a file in the in-progress dir until someone deleted it by hand. Tone mapped files on zscale came out noticeably darker than the source looked.
+Why: The old option names were too much alike to use without the help open (`--min-size` vs `--max-ratio`, `--scratch` vs `--wip`, `--archive` vs `ORIGINALS=move`), and flag names didn't match profile keys. The partial-copy bug could strand a file in the in-progress dir until someone deleted it by hand. Tone mapped files on zscale came out noticeably darker than the source looked.
 
-2026.12.01 - New command: sort_by_type
+## 2026.12.01 - New command, sort_by_type
 
 * sort_by_type: pulls files out of the subfolders of a directory into Category/extension folders (Audio, Video, Images, Text, Documents, Archives, Other), like Video/mkv or Audio/flac
 * Depth flag `-d` (default 1, 0 for unlimited), plus `-l` loose files, `-a` hidden files, `-c` copy, `-n` dry run, `-r` remove emptied folders, `-q` quiet
@@ -122,9 +169,9 @@ Reasons for changes: the old option names were too much alike to use without the
 * Files already inside the category folders are skipped, so a rerun only sorts new files
 * funchelp, README and maintenance.md list the new command
 
-Reasons for changes: moveav only sorts one folder in place. Flattening a folder full of folders and splitting it by type and extension had to be done by hand.
+Why: Moveav only sorts one folder in place. Flattening a folder full of folders and splitting it by type and extension had to be done by hand.
 
-2026.11.25 - media_transcode HDR support
+## 2026.11.25 - media_transcode HDR support
 
 * media_transcode 11: HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 instead of skipped. BT.2020 SDR files are gamut mapped to BT.709
 * Two backends: libplacebo (GPU through Vulkan, reads HDR10+ and the Dolby Vision RPU) and zscale + tonemap (CPU). `auto` tests libplacebo at start and falls back to zscale with the reason printed
@@ -137,9 +184,9 @@ Reasons for changes: moveav only sorts one folder in place. Flattening a folder 
 * Skip messages and the HDR log say why a file was skipped. The summary counts how many outputs were converted to SDR, and the marker tag records the backend
 * fmt_size printed negative byte counts raw, e.g. "saved -841278 B" when outputs grew
 
-Reasons for changes: HDR sources had to be converted by hand. Tone mapping in the script makes them part of the normal batch, and the metadata stripping plus the verify check keep an SDR file from going out tagged as HDR.
+Why: HDR sources had to be converted by hand. Tone mapping in the script makes them part of the normal batch, and the metadata stripping plus the verify check keep an SDR file from going out tagged as HDR.
 
-2026.11.25 - Backend overhaul / Security patches
+## 2026.11.25 - Backend overhaul, Security patches
 
 * Every script now parses its flags with getopts (long options like `--help` go through getopts too) and takes `-h` / `--help`
 * Plain tests use `[ ]` instead of `[[ ]]` and `(( ))`. `[[ ]]` is left only where it does pattern matching, `(( ))` only for `for` loops
@@ -184,9 +231,9 @@ Reasons for changes: HDR sources had to be converted by hand. Tone mapping in th
 * bashrc: the prompt hook goes in front of an existing PROMPT_COMMAND instead of replacing it, so terminal integrations keep working
 * README, maintenance.md and funchelp updated to match
 
-Reasons for changes: the scripts now follow the shell script rules in full, and a line-by-line review turned up the bugs above, several of which (pw_manager quitting, ripcd composers and hidden tracks, unpack's case-blind delete) were silent.
+Why: The scripts now follow the shell script rules in full, and a line-by-line review turned up the bugs above, several of which (pw_manager quitting, ripcd composers and hidden tracks, unpack's case-blind delete) were silent.
 
-2026.11.04 - Backend overhaul / Security patches / New script
+## 2026.11.04 - Backend overhaul, Security patches, New script
 
 * Every script now runs in strict mode (`set -euo pipefail`), checks its required commands up front and lists the missing ones, uses printf instead of echo, and passes shellcheck with no warnings
 * Removed the source-or-run dual mode. Sourcing a script would have pushed strict mode into your interactive shell, so every script now refuses to be sourced and leaves the shell alone
@@ -238,4 +285,4 @@ Reasons for changes: the scripts now follow the shell script rules in full, and 
 * scrmgr list and wipe exit 0 when there are no sessions, instead of screen's non-zero status
 * ufw_tui: validates ports, IPs and rule numbers before calling ufw, and a failing ufw command no longer drops you out of the menu
 
-Reasons for changes: bring every script in line with the shell script rules (strict mode, portable flags, printf, upfront dependency checks, underscore names), and fix the bugs the audit turned up along the way, a few of which could lose data or run commands.
+Why: Bring every script in line with the shell script rules (strict mode, portable flags, printf, upfront dependency checks, underscore names), and fix the bugs the audit turned up along the way, a few of which could lose data or run commands.

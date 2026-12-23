@@ -15,11 +15,13 @@
 (return 0 2>/dev/null) && { printf 'ripcd: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 shopt -s nullglob
 
 # --- Configuration ---
 VERBOSE=0
-SCRIPT_REVISION="6.1"
+SCRIPT_REVISION="6.2"
 USER_AGENT="shell_functions-ripcd/$SCRIPT_REVISION (https://github.com/NullAngst/shell_functions)"
 MAX_RETRIES=3
 RETRY_DELAY=5
@@ -87,9 +89,40 @@ human_size() {
     fi
 }
 
-# Safe for a file name: no path separators or characters other systems reject
+byte_len() {
+    local LC_ALL=C
+    printf '%s' "${#1}"
+}
+
+# Safe for a file name: no path separators, control bytes or characters other
+# systems reject, and no longer than $2 bytes (default 200). Linux stops at
+# 255, which some classical titles go past, and then nothing gets written.
 safe_filename() {
-    printf '%s' "$1" | sed 's/[\/:]/_/g; s/[*?"<>|]//g; s/^[[:space:]]*//; s/[[:space:]]*$//'
+    local max="${2:-200}" s
+    s="$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177' \
+        | sed 's/[\/:]/_/g; s/[*?"<>|]//g; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+    # One character at a time, so the cut never lands inside a UTF-8 one
+    while [ "$(byte_len "$s")" -gt "$max" ]; do
+        s="${s%?}"
+    done
+    printf '%s' "${s:-_}"
+}
+
+# Take the dots off the front of a name. They would hide the folder ("...And
+# You Will Know Us by the Trail of Dead"), and ".." is the folder above.
+no_leading_dots() {
+    local s="${1#"${1%%[!.]*}"}"
+    printf '%s' "${s:-_}"
+}
+
+# JPEG, PNG or GIF, going by the first bytes. flac won't encode at all when
+# its --picture is anything else, so an error page saved as the cover art
+# would fail every track.
+is_picture() {
+    case "$(LC_ALL=C od -An -v -t x1 -N 4 "$1" | tr -d ' \n')" in
+        ffd8ff*|89504e47|47494638) return 0 ;;
+    esac
+    return 1
 }
 
 # CUE sheets quote fields with ", so a " inside a title would end the field early
@@ -182,7 +215,8 @@ read_number() {
     local prompt="$1" lo="$2" hi="$3" default="$4" reply
     read -r -p "$prompt" reply || reply=""
     if [[ "$reply" =~ ^[0-9]+$ ]] && [ "$reply" -ge "$lo" ] && [ "$reply" -le "$hi" ]; then
-        printf '%s' "$reply"
+        # Plain base 10, or $(( )) would read 08 as a broken octal number
+        printf '%s' "$((10#$reply))"
     else
         printf '%s' "$default"
     fi
@@ -331,7 +365,7 @@ main() {
     printf 'Checking for required dependencies...\n'
     local -a missing=()
     local cmd
-    for cmd in cdparanoia curl jq md5sum eject wc sed date mktemp; do
+    for cmd in cdparanoia curl jq md5sum eject wc sed awk grep cut tr od dd cp mkdir date mktemp; do
         command_exists "$cmd" || missing+=("$cmd")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
@@ -520,7 +554,7 @@ main() {
                 read -r -p "Enter your choice (0-$release_count): " selection || selection=0
                 if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -le "$release_count" ]; then
                     if [ "$selection" -ne 0 ]; then
-                        SELECTED_INDEX=$((selection - 1))
+                        SELECTED_INDEX=$((10#$selection - 1))
                         METADATA_SOURCE="MusicBrainz"
                     fi
                     break
@@ -612,9 +646,16 @@ main() {
                     | .thumbnails["1200"] // .thumbnails.large // .image // empty' "$caa_json" 2>/dev/null || true)"
                 verbose_echo "CAA selected URL: $art_url"
             fi
-            [ -n "$art_url" ] || art_url="https://coverartarchive.org/release/$MBID/front"
+            # The archive lists its images with http:// links
+            case "$art_url" in
+                https://*) ;;
+                http://*) art_url="https://${art_url#http://}" ;;
+                *) art_url="https://coverartarchive.org/release/$MBID/front" ;;
+            esac
 
-            if curl -sL --max-time 30 -A "$USER_AGENT" -o "$COVER_ART_FILE" "$art_url" && [ -s "$COVER_ART_FILE" ]; then
+            # -f, so a 404 or 503 counts as a failure instead of getting
+            # saved as the picture
+            if curl -fsSL --max-time 30 -A "$USER_AGENT" -o "$COVER_ART_FILE" "$art_url" && is_picture "$COVER_ART_FILE"; then
                 art_size="$(file_size "$COVER_ART_FILE")"
                 success "Cover art downloaded ($(human_size "$art_size"))."
             else
@@ -656,7 +697,7 @@ main() {
                     warn "Invalid disc number. Defaulting to disc 1."
                 fi
                 if [[ "$total_in" =~ ^[0-9]+$ ]] && [ "$total_in" -ge "$DISC_NUMBER" ]; then
-                    TOTAL_DISCS="$total_in"
+                    TOTAL_DISCS="$((10#$total_in))"
                 else
                     warn "Invalid disc total. Defaulting to $DISC_NUMBER."
                     TOTAL_DISCS="$DISC_NUMBER"
@@ -720,7 +761,7 @@ main() {
                 read -r -p "Track number to edit: " track_edit || track_edit=""
                 if [[ "$track_edit" =~ ^[0-9]+$ ]] && [ "$track_edit" -ge 1 ] && [ "$track_edit" -le "$TRACK_COUNT" ]; then
                     read -r -p "New title: " new_title || new_title=""
-                    [ -z "$new_title" ] || TRACK_TITLES[track_edit - 1]="$new_title"
+                    [ -z "$new_title" ] || TRACK_TITLES[10#$track_edit - 1]="$new_title"
                 fi
                 ;;
             7)
@@ -737,8 +778,10 @@ main() {
     printf '\n'
 
     # --- Output directory ---
-    SAFE_ALBUM_ARTIST="$(safe_filename "$ALBUM_ARTIST")"
-    SAFE_ALBUM_TITLE="$(safe_filename "$ALBUM_TITLE")"
+    # 100 bytes each, since both go into one folder name and into the name of
+    # the checkpoint file
+    SAFE_ALBUM_ARTIST="$(no_leading_dots "$(safe_filename "$ALBUM_ARTIST" 100)")"
+    SAFE_ALBUM_TITLE="$(safe_filename "$ALBUM_TITLE" 100)"
     OUTPUT_DIR="$save_dir/$SAFE_ALBUM_ARTIST/$SAFE_ALBUM_ARTIST - $SAFE_ALBUM_TITLE"
     printf 'Creating output directory: %s\n' "$OUTPUT_DIR"
     mkdir -p -- "$OUTPUT_DIR" || error_exit "Could not create output directory."
@@ -765,13 +808,15 @@ main() {
     printf '\n'
 
     # --- Log, CUE and stats paths ---
+    local cue_name
+    cue_name="$(no_leading_dots "$SAFE_ALBUM_TITLE")"
     if [ "$TOTAL_DISCS" -gt 1 ]; then
         LOG_FILE="$OUTPUT_DIR/rip_log_disc$DISC_NUMBER.txt"
-        CUE_FILE="$OUTPUT_DIR/$SAFE_ALBUM_TITLE (Disc $DISC_NUMBER).cue"
+        CUE_FILE="$OUTPUT_DIR/$cue_name (Disc $DISC_NUMBER).cue"
         STATS_FILE="$OUTPUT_DIR/rip_stats_disc$DISC_NUMBER.json"
     else
         LOG_FILE="$OUTPUT_DIR/rip_log.txt"
-        CUE_FILE="$OUTPUT_DIR/$SAFE_ALBUM_TITLE.cue"
+        CUE_FILE="$OUTPUT_DIR/$cue_name.cue"
         STATS_FILE="$OUTPUT_DIR/rip_stats.json"
     fi
 

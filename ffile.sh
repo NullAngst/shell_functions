@@ -15,6 +15,8 @@
 (return 0 2>/dev/null) && { printf 'ffile: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 
 prog=ffile
 sep="================================================================================"
@@ -61,8 +63,10 @@ resolve_path() {
     fi
 }
 
+# -I keeps Python from importing modules out of the current folder. Without
+# it, a collections.py sitting next to a suspicious file would run.
 entropy_python() {
-    python3 - "$1" <<'PYEOF'
+    python3 -I - "$1" <<'PYEOF'
 import collections
 import math
 import sys
@@ -103,7 +107,7 @@ PYEOF
 
 main() {
     local missing=() cmd
-    for cmd in stat file wc du od dd sed tail tr cksum; do
+    for cmd in stat file wc du od dd sed tail tr cksum awk; do
         have "$cmd" || missing+=("$cmd")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
@@ -130,21 +134,20 @@ main() {
         exit 1
     fi
 
-    local target="$1" real safe
+    local shown="$1" target="$1" real
+    # Some of the tools don't honor --, and most read stdin when the name is
+    # just -, so a name starting with - gets a ./ in front
+    case "$target" in
+        -*) target="./$target" ;;
+    esac
     if [ ! -e "$target" ] && [ ! -L "$target" ]; then
-        printf '%s: "%s" does not exist\n' "$prog" "$target" >&2
+        printf '%s: "%s" does not exist\n' "$prog" "$shown" >&2
         exit 1
     fi
     real="$(resolve_path "$target")"
-    # Some of the optional tools don't honor --, so a name starting with -
-    # gets a ./ prefix for those instead.
-    safe="$target"
-    case "$safe" in
-        -*) safe="./$safe" ;;
-    esac
 
     header "IDENTITY"
-    printf '  Provided path : %s\n' "$target"
+    printf '  Provided path : %s\n' "$shown"
     printf '  Resolved path : %s\n' "$real"
     if [ -L "$target" ]; then
         printf '  Symlink target: %s\n' "$(readlink -- "$target" || printf '?')"
@@ -162,7 +165,7 @@ main() {
     # Everything below reads content, which only makes sense for a regular file
     if [ ! -f "$target" ]; then
         header "DONE"
-        printf '  "%s" is not a regular file, content checks skipped.\n\n' "$target"
+        printf '  "%s" is not a regular file, content checks skipped.\n\n' "$shown"
         exit 0
     fi
 
@@ -241,11 +244,11 @@ main() {
 
     header "HEX HEADER (first 256 bytes)"
     if have xxd; then
-        xxd -l 256 "$safe" 2>/dev/null || true
+        xxd -l 256 "$target" 2>/dev/null || true
     elif have hexdump; then
-        hexdump -C -n 256 "$safe" 2>/dev/null || true
+        hexdump -C -n 256 "$target" 2>/dev/null || true
     else
-        od -A x -t x1 -N 256 "$safe" 2>/dev/null || true
+        od -A x -t x1 -N 256 "$target" 2>/dev/null || true
     fi
 
     # tail -c seeks to near EOF instead of dumping the whole file, which on a
@@ -279,7 +282,7 @@ main() {
 
     header "EXIFTOOL METADATA"
     if have exiftool; then
-        exiftool "$safe" 2>/dev/null || true
+        exiftool "$target" 2>/dev/null || true
     else
         printf '  exiftool not installed. Install it for deep metadata on images, PDFs, office docs.\n'
         printf '  (Debian/Ubuntu: libimage-exiftool-perl, openSUSE/Fedora: perl-Image-ExifTool, or whichever your distro calls it)\n'
@@ -287,14 +290,14 @@ main() {
 
     header "BINWALK (embedded file signatures)"
     if have binwalk; then
-        binwalk "$safe" 2>/dev/null || true
+        binwalk "$target" 2>/dev/null || true
     else
         printf '  binwalk not installed.\n'
     fi
 
     header "ENTROPY ESTIMATE"
     if have ent; then
-        ent "$safe" 2>/dev/null || true
+        ent "$target" 2>/dev/null || true
     elif have python3; then
         entropy_python "$target"
     else
@@ -302,17 +305,19 @@ main() {
     fi
 
     header "DONE"
-    printf '  Target: %s\n\n' "$target"
+    printf '  Target: %s\n\n' "$shown"
 }
 
 # The file name, metadata fields and tool output can all carry escape
 # sequences a terminal would act on, which is exactly what a suspicious file
 # might try. On a terminal, control bytes other than tab and newline are
-# shown as dots. Piped or redirected output is left alone.
+# shown as dots. So are U+0080 to U+009F (C2 80 to C2 9F in UTF-8), since some
+# terminals take U+009B for the start of an escape sequence. Piped or
+# redirected output is left alone.
 if [ -t 1 ]; then
-    # 31 control bytes in, 31 dots out: equal-length sets keep tr portable
-    dots="$(printf '%31s' '' | tr ' ' '.')"
-    main "$@" | tr '\000-\010\013-\037\177' "$dots"
+    # awk rather than tr and sed, since it can flush every line. Two filters
+    # in a row would hold the report back until the slow parts are done.
+    main "$@" | LC_ALL=C awk '{ gsub(/[\001-\010\013-\037\177]/, "."); gsub(/\302[\200-\237]/, "."); print; fflush() }'
 else
     main "$@"
 fi

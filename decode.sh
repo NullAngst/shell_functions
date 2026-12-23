@@ -25,7 +25,9 @@ export LC_ALL=C
 
 # Print one byte given its value (0-255).
 byte_out() {
-    printf '%b' "\\x$(printf '%02x' "$1")"
+    local hex
+    printf -v hex '%02x' "$1"
+    printf '%b' "\\x$hex"
 }
 
 # Print the UTF-8 encoding of a Unicode code point.
@@ -176,7 +178,7 @@ main() {
     printf '\n'
 
     printf 'Hexadecimal Decode: '
-    clean="$(printf '%s' "$input" | tr -d ' \t')"
+    clean="$(printf '%s' "$input" | tr -d ' \t\n')"
     clean="${clean#0x}"
     if [[ "$clean" =~ ^[0-9A-Fa-f]+$ ]] && [ $(( ${#clean} % 2 )) -eq 0 ]; then
         for (( i = 0; i < ${#clean}; i += 2 )); do
@@ -194,7 +196,7 @@ main() {
     printf '\n'
 
     printf 'Binary Decode: '
-    clean="$(printf '%s' "$input" | tr -d ' \t')"
+    clean="$(printf '%s' "$input" | tr -d ' \t\n')"
     if [[ "$clean" =~ ^[01]+$ ]] && [ $(( ${#clean} % 8 )) -eq 0 ]; then
         for (( i = 0; i < ${#clean}; i += 8 )); do
             byte_out "$(( 2#${clean:i:8} ))"
@@ -203,9 +205,10 @@ main() {
     printf '\n'
 
     printf 'URL Decode: '
-    clean="${input//\\/\\\\}"
-    clean="${clean//+/ }"
-    printf '%b' "${clean//%/\\x}"
+    # Only a % with two hex digits after it is an escape, so "100% sure" keeps
+    # its %. Backslashes are doubled first, so %b leaves them as they are.
+    clean="$(printf '%s' "${input//+/ }" | sed -e 's/\\/\\\\/g' -e 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"
+    printf '%b' "$clean"
     printf '\n'
 
     printf 'ROT13 Decode: '
@@ -235,11 +238,13 @@ main() {
 
 # Decoded bytes can be anything, including escape sequences that a terminal
 # would act on. On a terminal, control bytes other than tab and newline are
-# shown as dots. Piped or redirected output stays byte-exact.
+# shown as dots. So are U+0080 to U+009F (C2 80 to C2 9F in UTF-8), since some
+# terminals take U+009B for the start of an escape sequence. Piped or
+# redirected output stays byte-exact.
 if [ -t 1 ]; then
     # 31 control bytes in, 31 dots out: equal-length sets keep tr portable
     dots="$(printf '%31s' '' | tr ' ' '.')"
-    main "$@" | tr '\000-\010\013-\037\177' "$dots"
+    main "$@" | tr '\000-\010\013-\037\177' "$dots" | sed $'s/\302[\200-\237]/./g'
 else
     main "$@"
 fi

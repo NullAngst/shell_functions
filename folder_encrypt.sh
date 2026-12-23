@@ -17,6 +17,8 @@
 (return 0 2>/dev/null) && { printf 'folder_encrypt: run this as a command, do not source it\n' >&2; return 1; }
 
 set -euo pipefail
+# An exported CDPATH can send cd to a different folder of the same name
+unset CDPATH
 
 prog=folder_encrypt
 # Paths created by the step in progress, removed if it fails or is interrupted
@@ -53,7 +55,12 @@ EOF
 cleanup() {
     local p
     for p in "${PARTIAL[@]}"; do
-        [ -e "$p" ] && rm -f -- "$p"
+        if [ -d "$p" ]; then
+            # An archived folder can lack the write bit, and rm can't empty
+            # one like that
+            find "$p" -type d ! -perm -u+w -exec chmod u+w {} + 2>/dev/null || true
+        fi
+        rm -rf -- "$p"
     done
     PARTIAL=()
 }
@@ -79,7 +86,7 @@ encrypt_folder() {
     base_name="$(basename -- "$folder_path")"
     gpg_file="$folder_path.tar.gz.gpg"
 
-    if [ -e "$gpg_file" ]; then
+    if [ -e "$gpg_file" ] || [ -L "$gpg_file" ]; then
         err "\"$gpg_file\" already exists, skipping \"$folder_path\""
         return 1
     fi
@@ -101,49 +108,72 @@ encrypt_folder() {
     fi
 }
 
+# Move one extracted item next to the archive. Moving a folder to another
+# parent needs write permission on the folder itself, so a read-only one gets
+# the bit for the length of the move.
+move_out() {
+    local item="$1" dest="$2/${1##*/}"
+    if [ -d "$item" ] && [ ! -L "$item" ] && [ ! -w "$item" ]; then
+        chmod u+w -- "$item" && mv -- "$item" "$dest" && chmod u-w -- "$dest"
+    else
+        mv -- "$item" "$dest"
+    fi
+}
+
 decrypt_file() {
     local gpg_file="$1"
-    local parent_dir tmp_tar name clash=""
+    local parent_dir tmp_dir item name
+    local -a items=()
     parent_dir="$(dirname -- "$gpg_file")"
 
     # Decrypt fully before extracting: gpg only reports a bad passphrase or a
-    # tampered file at the very end, and a half-extracted tree is worse than none.
-    # The temp file goes next to the archive rather than in $TMPDIR, since a
+    # tampered file at the very end. Extracting happens in a folder of its own,
+    # so a failure leaves nothing half done next to your files.
+    # The temp folder goes next to the archive rather than in $TMPDIR, since a
     # big folder may not fit in a RAM-backed /tmp.
-    if ! tmp_tar="$(mktemp "$parent_dir/.folder_encrypt.XXXXXX")"; then
-        err "cannot create a temporary file in \"$parent_dir\""
+    if ! tmp_dir="$(mktemp -d "$parent_dir/.folder_encrypt.XXXXXX")"; then
+        err "cannot create a temporary folder in \"$parent_dir\""
         return 1
     fi
-    PARTIAL=("$tmp_tar")
+    PARTIAL=("$tmp_dir")
+    mkdir -- "$tmp_dir/out" || { cleanup; return 1; }
 
     printf 'Decrypting "%s"...\n' "$gpg_file"
-    if ! gpg --yes --decrypt -o "$tmp_tar" -- "$gpg_file"; then
+    if ! gpg --yes --decrypt -o "$tmp_dir/tar.gz" -- "$gpg_file"; then
         cleanup
         err "decryption failed for \"$gpg_file\""
         return 1
     fi
 
-    # Refuse to extract on top of something that already exists
-    while IFS= read -r name; do
-        [ -n "$name" ] || continue
-        if [ -e "$parent_dir/$name" ] || [ -L "$parent_dir/$name" ]; then
-            clash="$name"
-            break
-        fi
-    done < <(tar -tzf "$tmp_tar" | sed -e 's,^\./,,' -e 's,/.*,,' | sort -u)
-
-    if [ -n "$clash" ]; then
-        cleanup
-        err "\"$parent_dir/$clash\" already exists, move it out of the way and run this again"
-        return 1
-    fi
-
     printf 'Extracting...\n'
-    if ! tar -xzf "$tmp_tar" -C "$parent_dir"; then
+    if ! tar -xzf "$tmp_dir/tar.gz" -C "$tmp_dir/out"; then
         cleanup
-        err "failed to extract \"$gpg_file\", anything partly extracted is still in $parent_dir"
+        err "failed to extract \"$gpg_file\", nothing was changed"
         return 1
     fi
+
+    # Refuse to put anything on top of something that already exists. This
+    # looks at what came out rather than at tar's listing, which writes odd
+    # names as escapes (\303\251 for an accented e in the C locale), so a
+    # clash on one of those went unnoticed and got overwritten.
+    while IFS= read -r -d '' item; do
+        items+=("$item")
+    done < <(find "$tmp_dir/out" -mindepth 1 -maxdepth 1 -print0)
+    for item in "${items[@]}"; do
+        name="${item##*/}"
+        if [ -e "$parent_dir/$name" ] || [ -L "$parent_dir/$name" ]; then
+            cleanup
+            err "\"$parent_dir/$name\" already exists, move it out of the way and run this again"
+            return 1
+        fi
+    done
+    for item in "${items[@]}"; do
+        if ! move_out "$item" "$parent_dir"; then
+            cleanup
+            err "could not move \"${item##*/}\" into \"$parent_dir\""
+            return 1
+        fi
+    done
     cleanup
 
     printf 'Decryption and extraction successful for "%s".\n' "$gpg_file"
@@ -156,11 +186,11 @@ decrypt_file() {
 # A free name inside dir for a loose file, never clobbering an existing one.
 free_name() {
     local dir="$1" name="$2" i=1
-    if [ ! -e "$dir/$name" ]; then
+    if [ ! -e "$dir/$name" ] && [ ! -L "$dir/$name" ]; then
         printf '%s' "$dir/$name"
         return 0
     fi
-    while [ -e "$dir/$name.$i" ]; do
+    while [ -e "$dir/$name.$i" ] || [ -L "$dir/$name.$i" ]; do
         i=$((i + 1))
     done
     printf '%s' "$dir/$name.$i"
@@ -171,7 +201,7 @@ main() {
     local -a items=()
 
     local missing=() cmd
-    for cmd in gpg tar gzip mktemp sed sort; do
+    for cmd in gpg tar gzip mktemp find mkdir mv rm chmod dirname basename tty; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     if [ "${#missing[@]}" -gt 0 ]; then

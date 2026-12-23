@@ -22,31 +22,31 @@ Every command is the file name without `.sh`, unless the file has a `COMMANDS:` 
 
 | File | Command | What it does | Needs |
 |---|---|---|---|
-| `vmv.sh` | `vmv` | Verbose move via `rsync`. Removes source files as they transfer, then deletes source directories left empty. `vmv <src> [src...] <dest>` | `rsync` |
+| `vmv.sh` | `vmv` | Verbose move via `rsync`. Removes source files as they transfer, then deletes source directories left empty. Refuses to move something to where it already is. `vmv <src> [src...] <dest>` | `rsync` |
 | `vcp.sh` | `vcp` | Verbose copy via `rsync`, skipping files that already exist at the destination. `vcp <src> [src...] <dest>` | `rsync` |
 | `unpack.sh` | `unpack` | Extracts archives into a folder of their own, then deletes the source on success. Everything that comes out is searched, subfolders included, for archives inside archives. Handles tar, tar.gz/tgz, tar.bz2/tbz2/tbz, tar.xz/txz, tar.zst/tzst, zip, rar, 7z, bare gz/bz2/xz/zst, and split sets (`.partN.rar`, `.rNN`, `.zNN`, `.zip.NNN`, `.7z.NNN`, `name.tar.001`). Given a directory it unpacks the archives directly inside it, `-r` searches its subfolders too. `-k` keeps sources, `-n` is a dry run, `-v` shows extractor output, `-d N` caps nesting depth (default 8). | `tar`, plus `gzip`/`bzip2`/`xz`/`zstd`, `unrar` or `7z`, and `7z`/`7zz`/`7za`, only for the formats it actually hits |
-| `scrmgr.sh` | `scrmgr` | One entry point for GNU `screen`: `scrmgr start <name>`, `resume <name>`, `kill <name>`, `list`, `wipe`. | `screen` |
-| `moveav.sh` | `moveav` | Sorts files into `images/`, `videos/`, and `audio/` subfolders by extension. `moveav [-R] [dir]`, `-R` sorts each subdirectory on its own. A name that's already taken gets a `_1`, `_2`, ... suffix instead of being overwritten. | nothing extra |
+| `scrmgr.sh` | `scrmgr` | One entry point for GNU `screen`: `scrmgr start <name>`, `resume <name>`, `kill <name>`, `list`, `wipe`. Names have to match in full, so `kill web` never takes `webserver` down. | `screen` |
+| `moveav.sh` | `moveav` | Sorts files into `images/`, `videos/`, and `audio/` subfolders by extension. `moveav [-R] [dir]`, `-R` sorts each subdirectory on its own. A name that's already taken gets a `_1`, `_2`, ... suffix instead of being overwritten. TypeScript files (`.ts`, `.mts`) stay where they are. | `file` (optional, without it TypeScript counts as video) |
 | `shredfile.sh` | `shredfile` | `shred -vzu` on one file after a confirmation prompt. | `shred` (coreutils) |
 | `shredfolder.sh` | `shredfolder` | `shred -vzu` on every file in a directory, then removes the directory, after a confirmation prompt. If any file fails to shred, the directory stays so you can see what's left. | `shred` (coreutils) |
 | `ffile.sh` | `ffile` | Forensic file report: stat, md5/sha1/sha256/sha512/b2 checksums, lsattr, getfattr, getfacl, lsof, package ownership, hex header and tail, printable strings, exiftool metadata, binwalk signatures, byte entropy. A missing optional tool just means less output. | `file`, `stat`, `md5sum`, `du`, `od`, `dd`; optional: `exiftool`, `binwalk`, `xxd` or `hexdump`, `strings`, `getfattr`, `getfacl`, `lsof`, `ent` or `python3` |
-| `cleandir.sh` | `cleandir` | Removes empty directories. `cleandir [-r] [dir]`, current directory by default, `-r` recurses. | nothing extra |
+| `cleandir.sh` | `cleandir` | Removes empty directories. `cleandir [-r] [dir]`, current directory by default, `-r` recurses. Leaves everything inside `.git` alone. | nothing extra |
 | `sort_by_type.sh` | `sort_by_type` | Pulls files out of the subfolders of a directory and sorts them into `Category/extension` folders inside it: `Video/mkv`, `Audio/flac`, `Text/srt`, and so on. Categories are `Audio`, `Video`, `Images`, `Text`, `Documents`, `Archives` and `Other`, extension folders are lowercased, files with no extension go in `no_ext`, and `.tar.gz` style names stay together. Unknown extensions get sorted by what `file` says they are. `sort_by_type [-d N] [-l] [-a] [-c] [-n] [-r] [-q] [dir]`: `-d` sets how many levels down to look (default 1, `0` is unlimited), `-l` also sorts loose files in `dir` itself, `-a` includes hidden files, `-c` copies instead of moving, `-n` is a dry run, `-r` removes folders left empty, `-q` only prints the summary. A name that's already taken gets a `_1`, `_2`, ... suffix, and files already in the category folders are left alone, so reruns only sort new stuff. | `file` (optional, without it unknown extensions go to `Other`) |
 | `audio_convert_functions.sh` | `2mp3`, `2flac`, `2ogg` | Converts audio with `ffmpeg`. A file converts next to itself. A directory batch-converts every audio file directly inside it (not recursive) into a `converted/` subfolder, skipping files already in the target format and never overwriting output. `-v` uses the top VBR mode for MP3/OGG instead of a fixed bitrate; FLAC ignores it. Cover art is kept for MP3 and FLAC. | `ffmpeg` |
 | `funchelp.sh` | `funchelp` | Prints a summary of every command in this set and the aliases from the bundled rc files. | nothing extra |
 
 `moveav` and `sort_by_type` sound alike but do different jobs. `moveav` sorts the files sitting in one folder into `images/`, `videos/` and `audio/` right there. `sort_by_type` flattens a folder of folders: it pulls everything up out of the subfolders and splits it by type and extension. DO A DRY RUN (`-n`) BEFORE RUNNING `sort_by_type -d 0` ON ANYTHING BIG. It moves files and there's no undo, so pointed at your home folder it flattens everything you own into `Category/ext` folders.
 
-A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data on SSDs or on copy-on-write filesystems like Btrfs, since the overwrite can land on different blocks than the original data. Both prompts say so. Believe them. Both also refuse a symlink as the target, since shred would wipe what it points at and only remove the link.
+A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data on SSDs or on copy-on-write filesystems like Btrfs, since the overwrite can land on different blocks than the original data. Both prompts say so. Believe them. Both also refuse a symlink as the target, since shred would wipe what it points at and only remove the link. Both warn when a file has other names (hard links), since those lose their contents too, and `rsync --link-dest` backups are full of them. `shredfolder` won't touch `/`, your home folder, a folder that holds it, or the folder you're in.
 
 ## Bigger tools
 
 | File | Command | What it does | Needs |
 |---|---|---|---|
 | `decode.sh` | `decode` | Prints every plausible decoding of one string: base64 (standard and URL-safe), base32, base85/Z85, hex, octal, decimal, binary, URL/percent, ROT13, ROT47, Atbash, HTML entities, and all 25 Caesar shifts. Schemes that don't fit are left blank. `decode '<string>'`, or `decode -- '<string>'` when it starts with `-`. On a terminal, control bytes in the output show as dots, so a decoded escape sequence can't mess with your terminal. | `basenc` (coreutils 8.31+) for Z85 |
-| `file_encrypt.sh` | `file_encrypt` | GPG symmetric AES-256. `file_encrypt FILE` encrypts, `file_encrypt -D FILE.gpg` decrypts. Never writes over an existing file. Asks before deleting the source afterward. | `gpg` |
-| `folder_encrypt.sh` | `folder_encrypt` | Tars and GPG-encrypts a folder, `-D` reverses it. Encryption streams tar straight into gpg, so no unencrypted archive touches the disk. `-R` is bulk mode: every subdirectory of the target is handled on its own (or every `.gpg` inside it, with `-D`), and loose files in the target get moved into `loose_files/` first so they aren't left out. Asks before deleting sources, and won't extract on top of a folder that already exists. | `gpg`, `tar`, `gzip` |
-| `pw_manager.sh` | `pw_manager` | Menu-driven password manager. Vaults are GPG-encrypted tar archives (`.gpg` single password, `.gpg2` two-layer, two passwords), unpacked to RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`) while open. Search, add, and edit entries in a TUI, import/export CSV compatible with Bitwarden and KeePassXC, per-vault locking, rolling backups with a retention period. New vaults are added to the known-vaults list on their own. | `gpg`, `tar`, `gzip`; `python3` for CSV; `wl-copy` (Wayland) or `xclip`/`xsel` (X11) for clipboard |
+| `file_encrypt.sh` | `file_encrypt` | GPG symmetric AES-256. `file_encrypt FILE` encrypts, `file_encrypt -D FILE.gpg` decrypts, to a file only you can read. Never writes over an existing file. Asks before deleting the source afterward. | `gpg` |
+| `folder_encrypt.sh` | `folder_encrypt` | Tars and GPG-encrypts a folder, `-D` reverses it. Encryption streams tar straight into gpg, so no unencrypted archive touches the disk. `-R` is bulk mode: every subdirectory of the target is handled on its own (or every `.gpg` inside it, with `-D`), and loose files in the target get moved into `loose_files/` first so they aren't left out. Asks before deleting sources, and won't extract on top of a folder that already exists. A decrypt that fails leaves nothing behind. | `gpg`, `tar`, `gzip` |
+| `pw_manager.sh` | `pw_manager` | Menu-driven password manager. Vaults are GPG-encrypted tar archives (`.gpg` single password, `.gpg2` two-layer, two passwords), unpacked to RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`) while open. Search, add, and edit entries in a TUI, import/export CSV compatible with Bitwarden and KeePassXC, per-vault locking, rolling backups with a retention period. New vaults are added to the known-vaults list on their own. RAM can still end up in swap, so if that matters to you, encrypt your swap or use zram. | `gpg`, `tar`, `gzip`; `python3` for CSV; `wl-copy` (Wayland) or `xclip`/`xsel` (X11) for clipboard |
 | `ripcd.sh` | `ripcd` | Interactive CD ripper. Pulls metadata, composers and cover art from MusicBrainz, supports multi-disc releases, offers to rip a hidden track before track 1, retries bad reads, resumes from the first failed track, writes a rip log, CUE sheet and checksums, and ReplayGain tags on FLAC. | `cdparanoia`, `curl`, `jq`, `eject`, `md5sum`; `flac` and `metaflac`, `lame`, or `oggenc` for the formats you pick |
 | `media_transcode.sh` | `media_transcode` | Batch-shrinks large video to HEVC in MKV, with optional downscaling, on CPU (libx265), NVIDIA (NVENC), or AMD/Intel (VAAPI). HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 (libplacebo on the GPU through Vulkan, or zscale on the CPU), BT.2020 SDR files are gamut mapped to BT.709. `--hdr skip` leaves them alone and logs them instead. No arguments opens a settings screen; flags or a saved profile plus `--yes` run it unattended (cron, systemd). See `media_transcode --help`, which starts with examples. | `ffmpeg`, `ffprobe`, `md5sum`; `flock` if you run more than one instance on the same library; for HDR, an ffmpeg built with libplacebo (plus a working Vulkan driver) or libzimg |
 | `media_transcode_podman.sh` | `media_transcode_podman` | The same tool as `media_transcode`, but ffmpeg and ffprobe run from a podman image (`lscr.io/linuxserver/ffmpeg` by default), so GPU HEVC encoding works on distros whose ffmpeg or Mesa leave HEVC out, like openSUSE. Each call is a throwaway `podman run --rm` with no network and only the folders it works on mounted. Same options and profile keys, plus `--ffmpeg-container`. Full guide with profile examples: [media_transcode_podman_README.md](media_transcode_podman_README.md). | `podman`, `crun`, an AMD or Intel GPU, your user in the `render` and `video` groups |
@@ -121,11 +121,11 @@ If you once did a per-user install (`funcupdate -u`) and later switched to this 
 
 ### What funcupdate does
 
-It clones the repo to a temp directory, removes every symlink in the `bin` directory that points into the `lib/shell_functions` directory along with the old scripts, then copies and links the new set (plus `zshrc` and `bashrc`). That clean-out step is what keeps a renamed or removed script from leaving a dead command behind.
+It clones the repo to a temp directory and copies the new set (plus `zshrc` and `bashrc`) into a staging folder next to the installed one. Then it removes every symlink in the `bin` directory that points into the `lib/shell_functions` directory along with the old scripts, moves the new ones into place and links them. That clean-out step is what keeps a renamed or removed script from leaving a dead command behind.
 
 It's careful about what it touches:
 
-- if the clone fails or comes back empty, the current install is left exactly as it was
+- if the clone fails or comes back empty, or the new files don't fit on the disk, the current install is left exactly as it was
 - symlinks it didn't create are left alone
 - a command name that's already taken by a file it didn't create gets skipped with a warning, not overwritten
 
@@ -277,7 +277,7 @@ The settings live in `~/.config/appimage_contain/containers/NAME.conf`, plain te
 
 It gets:
 
-- its folder, as its home, read and write, plus the unpacked AppImage at `/opt/app`
+- its folder, as its home, read and write, plus the unpacked AppImage at `/opt/app`. The `.appimage_contain` folder in there is read-only for it, so it can't tamper with what gets mounted on the next run
 - `/usr`, `/etc` and `/sys` read-only, so system libraries, fonts and GPU drivers work
 - `/dev/dri` (and the NVIDIA device nodes when there are any)
 - the Wayland socket, the X11 socket unless `x11=off`, and the PipeWire and PulseAudio sockets
@@ -311,7 +311,7 @@ DON'T POINT IT AT A FOLDER YOU CARE ABOUT. The app can read, change and delete e
 
 ### How it unpacks
 
-An AppImage is a small ELF runtime with a squashfs image glued on the end. `AppImageContain` reads the runtime's ELF header to find where the image starts and hands that offset to `unsquashfs`, so nothing from the AppImage runs on your machine while unpacking.
+An AppImage is a small ELF runtime with a squashfs image glued on the end. `AppImageContain` reads the runtime's ELF header to find where the image starts and hands that offset to `unsquashfs`, so nothing from the AppImage runs on your machine while unpacking. `unsquashfs` itself runs in a sandbox that sees only the AppImage and the folder it unpacks into, since a crafted image could write outside that folder in versions before 4.5.1.
 
 Without `unsquashfs`, or for an AppImage that isn't squashfs inside (some newer ones use DwarFS), it falls back to the AppImage's own `--appimage-extract`, run inside a sandbox that sees a scratch folder and has no network. Older AppImages need `libfuse2` installed even for that, which is one more reason to have `unsquashfs`.
 
@@ -319,7 +319,7 @@ The icon for the menu entry is also copied from inside a sandbox that only sees 
 
 ### Tests
 
-`bash tests/appimage_contain_test.sh` tests it without touching your real home folder or container list. The first half checks the ELF reading, names, settings, the folder-safety check and the settings file. The second half builds a fake AppImage and runs it in real sandboxes, then checks what it could see: the rest of your home, shares, environment, network, machine-id and D-Bus. That half needs `bwrap`, `mksquashfs` and `unsquashfs` (and `dbus-daemon`, `dbus-send` and `xdg-dbus-proxy` for the D-Bus part), and skips itself without them. GitHub Actions runs shellcheck on every script and runs these tests on every push to main and every pull request, along with `tests/media_transcode_test.sh`, which encodes small generated clips with both media_transcode scripts.
+`bash tests/appimage_contain_test.sh` tests it without touching your real home folder or container list. The first half checks the ELF reading, names, settings, the folder-safety check and the settings file. The second half builds a fake AppImage and runs it in real sandboxes, then checks what it could see: the rest of your home, shares, environment, network, machine-id and D-Bus. That half needs `bwrap`, `mksquashfs` and `unsquashfs` (and `dbus-daemon`, `dbus-send` and `xdg-dbus-proxy` for the D-Bus part), and skips itself without them. GitHub Actions runs shellcheck on every script and runs these tests on every push to main and every pull request, along with everything else in `tests/`. See [maintenance.md](maintenance.md) for what each one covers.
 
 ## Included shell config (`zshrc` / `bashrc`)
 
@@ -362,3 +362,8 @@ It uses the `zshrc` sitting next to it when there is one (the install steps abov
 IF YOUR ACCOUNT COMES FROM LDAP, SSSD OR SIMILAR, THE SHELL CHANGE WON'T STICK LOCALLY. The script tells you when that happens; change the shell wherever the account lives.
 
 Now every command is on your `PATH`, runs the same from Bash or Zsh, `funchelp` lists them whenever you forget one, and your prompt matches your terminal. Tinker as you see fit.
+
+## More
+
+- [CHANGELOG.md](CHANGELOG.md): what changed in each update, and why
+- [maintenance.md](maintenance.md): what to check every couple of months

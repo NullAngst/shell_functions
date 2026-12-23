@@ -8,6 +8,9 @@
 #   scrmgr kill <name>     Kill a session from the outside
 #   scrmgr list            List active sessions
 #   scrmgr wipe            Remove dead sessions from the list
+#
+# <name> has to be the whole name. For two sessions with the same name, use
+# the PID.NAME that "scrmgr list" shows.
 
 # Strict mode and exit would leak into the calling shell, so refuse to be sourced.
 (return 0 2>/dev/null) && { printf 'scrmgr: run this as a command, do not source it\n' >&2; return 1; }
@@ -33,7 +36,35 @@ need_name() {
     fi
 }
 
+# Set session to the PID.NAME of the one session called exactly $1. screen
+# itself matches the start of a name, so with no session called "web",
+# "kill web" would take "webserver" down instead.
+find_session() {
+    local want="$1" id
+    local -a hits=()
+    # Rows look like "<tab>1234.name<tab>(date)<tab>(Detached)"
+    while IFS=$'\t' read -r id _; do
+        [[ $id =~ ^[0-9]+\. ]] || continue
+        if [ "${id#*.}" = "$want" ] || [ "$id" = "$want" ] || [ "${id%%.*}" = "$want" ]; then
+            hits+=("$id")
+        fi
+    done < <(LC_ALL=C screen -list || true)
+
+    if [ "${#hits[@]}" -eq 0 ]; then
+        printf '%s: no session called "%s". See: %s list\n' "$prog" "$want" "$prog" >&2
+        exit 1
+    fi
+    if [ "${#hits[@]}" -gt 1 ]; then
+        printf '%s: more than one session is called "%s". Use one of these:\n' "$prog" "$want" >&2
+        printf '  %s\n' "${hits[@]}" >&2
+        exit 1
+    fi
+    session="${hits[0]}"
+}
+
 main() {
+    local session=""
+
     if ! command -v screen >/dev/null 2>&1; then
         printf '%s: missing required commands: screen\n' "$prog" >&2
         exit 1
@@ -66,12 +97,14 @@ main() {
             ;;
         resume)
             need_name "${1:-}" resume
+            find_session "$1"
             # -d -r detaches the session wherever it is attached, then reattaches it here
-            screen -d -r "$1"
+            screen -d -r "$session"
             ;;
         kill)
             need_name "${1:-}" kill
-            screen -X -S "$1" quit
+            find_session "$1"
+            screen -X -S "$session" quit
             ;;
         list)
             # screen -list exits non-zero whenever there are no live sessions,
