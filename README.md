@@ -52,6 +52,7 @@ A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data
 | `media_transcode_podman.sh` | `media_transcode_podman` | The same tool as `media_transcode`, but ffmpeg and ffprobe run from a podman image (`lscr.io/linuxserver/ffmpeg` by default), so GPU HEVC encoding works on distros whose ffmpeg or Mesa leave HEVC out, like openSUSE. Each call is a throwaway `podman run --rm` with no network and only the folders it works on mounted. Same options and profile keys, plus `--ffmpeg-container`. Full guide with profile examples: [media_transcode_podman_README.md](media_transcode_podman_README.md). | `podman`, `crun`, an AMD or Intel GPU, your user in the `render` and `video` groups |
 | `appimage_contain.sh` | `AppImageContain` | Runs AppImages in a bubblewrap sandbox that only sees one folder of yours, which becomes the app's home. `AppImageContain FILE DIR [-p gaming]` makes a container, no arguments opens a menu to run, add, edit or remove one. Network, X11, filtered D-Bus, shared folders, environment variables, app arguments and a menu entry are set per container. See below. | `bwrap`; `unsquashfs` (package `squashfs` or `squashfs-tools`), optional but recommended; `xdg-dbus-proxy` only for `dbus=on` |
 | `system_update.sh` | `system_update` | Finds the native package manager (apt, dnf, yum, zypper, pacman plus yay/paru for AUR, apk, xbps, emerge, eopkg, or nix), runs its full upgrade, then its cleanup only if the upgrade went through, then updates Flatpak and Snap if they're installed. On read-only-root openSUSE (MicroOS, Aeon, Kalpa) it uses `transactional-update` instead. `-l` / `--log` also appends to `/var/log/system_update.log`. | root |
+| `tmphost.sh` | `tmphost` | Points a domain and its `www` name at an IP you pick, in place of editing `/etc/hosts` by hand. `tmphost <domain> <ip>` adds the entry and takes it back out when you press Enter. `-k` leaves it in until `tmphost -c`, `-b` opens a throwaway browser window instead and leaves the hosts file alone. See below. | root, except with `-b`, which needs a Chromium-based browser |
 | `ufw_tui.sh` | `ufw_tui` | Menu-driven front end for `ufw`: list, add, and remove rules, allow or deny by port (`80/tcp`) or source IP, set default policies, enable/disable/reload, or reset. | `ufw`, root |
 | `use_my_zsh.sh` | `use_my_zsh` | Installs zsh if it's missing, makes it the login shell for you and root, and installs the bundled `zshrc` for both. See below. | root |
 | `funcupdate.sh` | `funcupdate` | Pulls the latest scripts from this repo and redeploys them. `funcupdate` updates the system-wide install (Option B) and asks sudo for root itself, `funcupdate -u` the per-user one (Option A). `-l` / `--log` also keeps a log. | `git` |
@@ -113,7 +114,7 @@ To update later, run `funcupdate -u`.
 
 No `PATH` change needed for this one. Steps 2 through 5 are also what `sudo bash funcupdate.sh` does, pulling the latest copy from GitHub.
 
-To update later, run `funcupdate`. It asks sudo for root itself, and so do `system_update`, `ufw_tui` and `use_my_zsh`. Some distros (RHEL and its clones, for one) set sudo's `secure_path` without `/usr/local/bin`, so a plain shell's `sudo funcupdate` can't find the command and says `command not found`. The bundled bashrc and zshrc fix that: their `sudo` hands sudo the full path when the command is one of these scripts, and leaves everything else alone. Your `~/.bashrc` or `~/.zshrc` is a copy, so after an update copy the new one over it (`use_my_zsh` does that for zsh) to pick up changes like this.
+To update later, run `funcupdate`. It asks sudo for root itself, and so do `system_update`, `tmphost`, `ufw_tui` and `use_my_zsh`. Some distros (RHEL and its clones, for one) set sudo's `secure_path` without `/usr/local/bin`, so a plain shell's `sudo funcupdate` can't find the command and says `command not found`. The bundled bashrc and zshrc fix that: their `sudo` hands sudo the full path when the command is one of these scripts, and leaves everything else alone. Your `~/.bashrc` or `~/.zshrc` is a copy, so after an update copy the new one over it (`use_my_zsh` does that for zsh) to pick up changes like this.
 
 If your installed copy is older than that and only says "Run it with sudo" or "this must be run as root", run funcupdate once by full path: `sudo /usr/local/bin/funcupdate`. After that, plain `funcupdate` works.
 
@@ -194,6 +195,7 @@ Tone mapping to 8-bit is dithered, but `--bit-depth 10` still gives smoother gra
 | `pw_manager` | Settings and the known-vaults list in `~/.config/pw_manager/` (respects `$XDG_CONFIG_HOME`), open vaults in `/dev/shm` (or `$XDG_RUNTIME_DIR`), backups in a `backups/` folder next to each vault. |
 | `ripcd` | Output defaults to `~/Music` (it asks), resume checkpoints in `~/.cache/ripcd/` (respects `$XDG_CACHE_HOME`), removed once a disc rips cleanly. |
 | `use_my_zsh` | `~/.zshrc` and `/root/.zshrc` (the old ones kept as `.zshrc.bak-<date>`), `/etc/shells`, and with `-n` the useradd defaults. |
+| `tmphost` | `/etc/hosts`, in lines that end in `# tmphost`. With `-b`, only a browser profile in `/tmp` (respects `$TMPDIR`), deleted when the window closes. |
 | `system_update`, `funcupdate` | `/var/log/system_update.log`, only with `-l` / `--log`. |
 | `funcupdate -u` | `~/.local/state/shell_functions/funcupdate.log`, only with `-l` / `--log`. |
 | `AppImageContain` | The container list in `~/.config/appimage_contain/containers/` (respects `$XDG_CONFIG_HOME`), menu entries as `~/.local/share/applications/appimage_contain_NAME.desktop` (respects `$XDG_DATA_HOME`), and in each container folder a `.appimage_contain/` holding the unpacked app, its icon and its machine-id. Whatever the app itself writes stays in its folder. |
@@ -320,6 +322,29 @@ The icon for the menu entry is also copied from inside a sandbox that only sees 
 ### Tests
 
 `bash tests/appimage_contain_test.sh` tests it without touching your real home folder or container list. The first half checks the ELF reading, names, settings, the folder-safety check and the settings file. The second half builds a fake AppImage and runs it in real sandboxes, then checks what it could see: the rest of your home, shares, environment, network, machine-id and D-Bus. That half needs `bwrap`, `mksquashfs` and `unsquashfs` (and `dbus-daemon`, `dbus-send` and `xdg-dbus-proxy` for the D-Bus part), and skips itself without them. GitHub Actions runs shellcheck on every script and runs these tests on every push to main and every pull request, along with everything else in `tests/`. See [maintenance.md](maintenance.md) for what each one covers.
+
+## Seeing a site on another server with tmphost
+
+`tmphost` sends one domain to an IP you pick, on your machine only. I use it to look at a site on its new server before the DNS gets switched.
+
+1. Run `tmphost domain.tld 203.0.113.10`. Both `domain.tld` and `www.domain.tld` now go to that IP, for every program on the machine.
+2. Open the site in a private window, since a normal one may still hold a connection to the old server or a cached redirect.
+3. Press Enter back in the terminal, and the entry is gone. Ctrl+C or closing the terminal does the same.
+
+You can give it either name, or paste a whole URL. It works out the domain and always maps both.
+
+`tmphost -b domain.tld 203.0.113.10` skips the hosts file and sudo. It opens a browser window with a profile of its own, where only those two names go to that IP. It starts with an empty cache and leaves nothing behind when you close it, so it's the one I'd use when all you need is a look at the site. It takes the first Chromium-based browser it finds (Brave, Chromium, Chrome, Vivaldi, Edge). To pick one, set `TMPHOST_BROWSER` in your rc file, to a command, a path to an AppImage, or something like `flatpak run com.brave.Browser`. Firefox can't do this, it has no option for it.
+
+`tmphost -k domain.tld 203.0.113.10` adds the entry and gives you the prompt back. IT STAYS THERE, REBOOTS INCLUDED, UNTIL YOU RUN `tmphost -c`. That also cleans up after a power cut or a `kill -9`, the two things the normal mode can't undo after.
+
+Things to know:
+
+- A certificate warning is normal when the new server doesn't have a certificate for the domain yet. If the domain uses HSTS, your normal browser won't let you past it. The `-b` window usually will, since it has never seen the site before.
+- The bar about an unsupported command-line flag in the `-b` window is normal. The flag it names is the mapping.
+- To check that you're on the right server, open the browser's dev tools, Network tab, click the first request and look at Remote Address.
+- Other subdomains aren't included. For `shop.domain.tld`, run it again in another terminal.
+- If the hosts file already has the domain, it stops and shows you the line, since two entries for one name would fight.
+- A browser set to use a proxy usually ignores both ways, because the proxy looks up the name.
 
 ## Included shell config (`zshrc` / `bashrc`)
 

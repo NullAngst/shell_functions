@@ -67,6 +67,7 @@ media_transcode        : Batch-shrink large video to HEVC MKV, HDR/DV tone mappe
 media_transcode_podman : media_transcode with ffmpeg from a podman image, for distros without HEVC (media_transcode_podman --help)
 system_update          : Full upgrade with the native package manager plus Flatpak/Snap, needs root (system_update [-l])
 ufw_tui                : Menu-driven front end for ufw, needs root
+tmphost                : Point a domain and its www at an IP until you press Enter, asks sudo itself (tmphost [-k|-b] <domain> <ip>, tmphost -c)
 use_my_zsh             : Make zsh your and root's login shell with the bundled zshrc, needs root (use_my_zsh -h)
 funcupdate             : Pull the latest scripts and redeploy, asks sudo itself (funcupdate, or funcupdate -u for a user install)
 

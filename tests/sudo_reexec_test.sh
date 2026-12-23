@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Tests that the scripts which need root re-run themselves through sudo when
-# started as a regular user: funcupdate, system_update, ufw_tui, use_my_zsh.
+# started as a regular user: funcupdate, system_update, tmphost, ufw_tui,
+# use_my_zsh.
 #
 # "sudo funcupdate" fails on distros whose sudo secure_path leaves out
 # /usr/local/bin (RHEL and its clones, for one), so each script has to ask
@@ -82,6 +83,7 @@ check() {
 check "funcupdate, no args" "$repo/funcupdate.sh"
 check "funcupdate -l" "$repo/funcupdate.sh" -l
 check "system_update --log" "$repo/system_update.sh" --log
+check "tmphost -k tmphost-test.example 203.0.113.10" "$repo/tmphost.sh" -k tmphost-test.example 203.0.113.10
 check "ufw_tui, no args" "$repo/ufw_tui.sh"
 check "use_my_zsh -t amber -y" "$repo/use_my_zsh.sh" -t amber -y
 

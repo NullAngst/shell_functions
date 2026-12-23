@@ -46,6 +46,9 @@ jobs:
       - name: sudo wrapper tests
         run: bash tests/sudo_wrapper_test.sh
 
+      - name: tmphost tests
+        run: TH_REQUIRE=1 bash tests/tmphost_test.sh
+
       - name: AppImageContain tests
         run: AIC_REQUIRE_SANDBOX=1 bash tests/appimage_contain_test.sh
 
