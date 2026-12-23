@@ -2,6 +2,14 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
+## 2026.12.23 - New command, tmphost
+
+* Added `tmphost <domain> <ip>`: points a domain and its `www` name at an IP through `/etc/hosts`, and takes the entry back out when you press Enter or Ctrl+C, or close the terminal. It takes either name, or a pasted URL. `-k` leaves the entry in, and `-c` removes everything it has added.
+* Added `tmphost -b <domain> <ip>`: opens a throwaway browser window where only those two names go to that IP. No root, and the hosts file isn't touched. Needs a Chromium-based browser.
+* Added `tests/tmphost_test.sh`, which CI runs, and a tmphost check in `tests/sudo_reexec_test.sh`.
+
+Why: Looking at a site on a new server before its DNS moves meant editing the hosts file by hand, and remembering to undo it afterward.
+
 ## 2026.12.23 - Security patches, bug fixes, faster unpack and pw_manager
 
 * BREAKING: `scrmgr resume` and `scrmgr kill` take the whole session name. screen matches the start of a name, so with no session called `web`, `scrmgr kill web` killed `webserver`. If two sessions share a name, use the `PID.NAME` from `scrmgr list`.
