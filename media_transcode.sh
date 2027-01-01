@@ -19,7 +19,7 @@ set -euo pipefail
 # An exported CDPATH can send cd to a different folder of the same name
 unset CDPATH
 
-readonly VERSION="14"
+readonly VERSION="15"
 readonly PROG=${0##*/}
 
 if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
@@ -196,7 +196,34 @@ secs_to_us() {
     fi
 }
 
-gib_to_bytes() { awk -v g="$1" 'BEGIN { printf "%.0f", g * 1073741824 }'; }
+# LARGER_THAN is a number of GiB, or a number ending in MB for MiB. Both count
+# in 1024s, like fmt_size and most file managers. A bare number has always
+# meant GiB here, so 4G and 4GB are stored as 4 and old profiles still match.
+# Anything that isn't a size comes back as it was, for valid_size to refuse.
+norm_size() {
+    local v=${1,,} n
+    if [[ $v =~ ^[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*([a-z]*)[[:space:]]*$ ]]; then
+        n=${BASH_REMATCH[1]}
+        case ${BASH_REMATCH[3]} in
+            m|mb|mib)    printf '%sMB' "$n"; return 0 ;;
+            ""|g|gb|gib) printf '%s' "$n"; return 0 ;;
+        esac
+    fi
+    printf '%s' "$1"
+}
+
+valid_size() { [[ $1 =~ ^[0-9]+(\.[0-9]+)?(MB)?$ ]]; }
+
+# "700MB" -> "700 MiB", "20" -> "20 GiB"
+size_label() {
+    case $1 in *MB) printf '%s MiB' "${1%MB}" ;; *) printf '%s GiB' "$1" ;; esac
+}
+
+size_to_bytes() {
+    local unit=1073741824
+    case $1 in *MB) unit=1048576 ;; esac
+    awk -v n="${1%MB}" -v u="$unit" 'BEGIN { printf "%.0f", n * u }'
+}
 
 # ~ and ~/x expansion (no eval), strip trailing slash
 expand_path() {
@@ -287,13 +314,16 @@ Examples
   Files over 4 GiB on an AMD or Intel GPU, at most 1080p, originals moved away:
     $PROG -i /srv/tv --larger-than 4 --encoder vaapi --max-height 1080 \\
         --archive-dir /srv/tv_originals --yes
+  Files over 700 MiB, down to 480p:
+    $PROG -i ~/Videos --larger-than 700MB --max-height 480 --yes
   Save settings as profile "tv", then run with it from cron:
     $PROG -i /srv/tv --encoder vaapi --save-profile tv
     $PROG --profile tv --yes
 
 Which files
   -i, --input-dir DIR         Folder to scan, subfolders included
-      --larger-than GIB       Only files bigger than this many GiB. Decimals ok, 0 = every file.
+      --larger-than SIZE      Only files bigger than this. A plain number is GiB, and MB on
+                              the end makes it MiB: 4, 1.5 or 700MB. 0 = every file.
                               Default $LARGER_THAN
       --skip-codecs LIST      Leave files already in these video codecs alone, e.g. hevc,av1
       --extensions LIST       File types to look at. Default:
@@ -307,7 +337,7 @@ How to encode
   -q, --quality N             0-51, lower = better quality and bigger files. Default $QUALITY.
                               It is CRF on cpu, CQ on nvidia, QP on vaapi, and the same number
                               does not give the same result on each.
-      --max-height N          Downscale anything taller than this, e.g. 720 or 1080.
+      --max-height N          Downscale anything taller than this, e.g. 480, 720 or 1080.
                               0 keeps the resolution. Default $MAX_HEIGHT
       --bit-depth 8|10        Default $BIT_DEPTH
       --lossless-audio WHAT   keep, eac3, aac or opus. Re-encodes TrueHD, DTS-HD MA, FLAC, ALAC
@@ -755,6 +785,7 @@ normalize_settings() {
     EXTENSIONS=${EXTENSIONS//,/ }; EXTENSIONS=${EXTENSIONS//./}
     read -r -a exts <<< "$EXTENSIONS" || true
     EXTENSIONS="${exts[*]}"
+    LARGER_THAN=$(norm_size "$LARGER_THAN")
     MAX_HEIGHT=${MAX_HEIGHT%[pP]}
     AUDIO_LANGUAGES=$(norm_lang_list "$AUDIO_LANGUAGES")
     SUBTITLE_LANGUAGES=$(norm_lang_list "$SUBTITLE_LANGUAGES")
@@ -785,7 +816,7 @@ validate_settings() {
     if [ -z "$INPUT_DIR" ]; then verr "Input dir (--input-dir): not set."
     else check_dir "Input dir (--input-dir)" "$INPUT_DIR"; fi
 
-    [[ $LARGER_THAN =~ ^[0-9]+(\.[0-9]+)?$ ]] || verr "Larger than (--larger-than): needs a number of GiB, like 20 or 1.5."
+    valid_size "$LARGER_THAN" || verr "Larger than (--larger-than): needs a number of GiB, like 20 or 1.5, or a size in MB, like 700MB."
 
     case $ENCODER in
         cpu|nvidia|vaapi) have_encoder "$(enc_name)" || verr "Encoder (--encoder): $(enc_name) is not in this ffmpeg build." ;;
@@ -795,7 +826,7 @@ validate_settings() {
 
     is_int_range "$QUALITY" 0 51 || verr "Quality (--quality): a whole number from 0 to 51."
     if ! [[ $MAX_HEIGHT =~ ^[0-9]+$ ]] || { [ "$(( 10#$MAX_HEIGHT ))" -ne 0 ] && [ "$(( 10#$MAX_HEIGHT ))" -lt 120 ]; }; then
-        verr "Max height (--max-height): 0 to keep the resolution, or a height like 720 or 1080."
+        verr "Max height (--max-height): 0 to keep the resolution, or a height like 480, 720 or 1080."
     fi
     [ "$BIT_DEPTH" = 8 ] || [ "$BIT_DEPTH" = 10 ] || verr "Bit depth (--bit-depth): 8 or 10."
     case $LOSSLESS_AUDIO in
@@ -1010,7 +1041,7 @@ draw_menu() {
     rule
     menu_head "Which files"
     menu_item 1  "Input dir"       "$( [ -n "$INPUT_DIR" ] && printf '%s' "$INPUT_DIR" || printf '%s(not set)%s' "$C_RED" "$C_RST")"
-    menu_item 2  "Larger than"     "$LARGER_THAN GiB"
+    menu_item 2  "Larger than"     "$(size_label "$LARGER_THAN")"
     menu_item 3  "Skip codecs"     "$(opt_or_none "$SKIP_CODECS")"
     menu_item 4  "Order"           "$(desc_order)"
     menu_head "How to encode"
@@ -1100,9 +1131,10 @@ edit_item() {
     printf '\n'
     case $1 in
         1)  prompt_dir "Folder to scan, subfolders included" "$INPUT_DIR" && INPUT_DIR=$REPLY_VAL ;;
-        2)  while prompt_text "Only files bigger than this many GiB (decimals ok, 0 = every file)" "$LARGER_THAN"; do
-                [[ $REPLY_VAL =~ ^[0-9]+(\.[0-9]+)?$ ]] && { LARGER_THAN=$REPLY_VAL; break; }
-                printf '%s\n' "  Please enter a number like 20 or 1.5."
+        2)  while prompt_text "Only files bigger than this, in GiB, or in MB like 700MB (0 = every file)" "$LARGER_THAN"; do
+                REPLY_VAL=$(norm_size "$REPLY_VAL")
+                valid_size "$REPLY_VAL" && { LARGER_THAN=$REPLY_VAL; break; }
+                printf '%s\n' "  Please enter a size like 20, 1.5 or 700MB."
             done ;;
         3)  while prompt_text "Leave files in these video codecs alone, comma separated (e.g. hevc,av1)" "$SKIP_CODECS"; do
                 REPLY_VAL=${REPLY_VAL,,}; REPLY_VAL=${REPLY_VAL// /}
@@ -1112,7 +1144,7 @@ edit_item() {
         4)  prompt_choice "Work through them" "$ORDER" path largest smallest && ORDER=$REPLY_VAL ;;
         5)  edit_encoder ;;
         6)  prompt_int "$(quality_label), 0-51 (lower = better quality, bigger file)" "$QUALITY" 0 51 && QUALITY=$REPLY_VAL ;;
-        7)  prompt_int "Downscale anything taller than this, e.g. 720 or 1080 (0 = keep resolution)" "$MAX_HEIGHT" 0 8640 && MAX_HEIGHT=$REPLY_VAL ;;
+        7)  prompt_int "Downscale anything taller than this, e.g. 480, 720 or 1080 (0 = keep resolution)" "$MAX_HEIGHT" 0 8640 && MAX_HEIGHT=$REPLY_VAL ;;
         8)  prompt_choice "Bit depth" "$BIT_DEPTH" 8 10 && BIT_DEPTH=$REPLY_VAL ;;
         10) printf '%s\n' "    Comma-separated codes like eng or eng,fre. Tracks with no language tag are always kept."
             printf '%s\n' "    If no audio track is in a listed language, all audio is kept. Empty keeps every track."
@@ -2494,7 +2526,7 @@ prepare_run() {
     LOCK_DIR="$STATE_DIR/locks"
     NOGAIN_LIST="$STATE_DIR/no-gain.list"
     HDR_LOG="$INPUT_DIR/$HDR_LOG_NAME"
-    MIN_BYTES=$(gib_to_bytes "$LARGER_THAN")
+    MIN_BYTES=$(size_to_bytes "$LARGER_THAN")
 
     if [ "$DRY_RUN" -eq 0 ]; then
         mkdir -p -- "$LOCK_DIR" || die "Cannot create $LOCK_DIR"
@@ -2579,7 +2611,7 @@ print_header() {
     for s in "${SIZES[@]}"; do total_bytes=$(( total_bytes + s )); done
     rule
     printf '  Input dir    : %s\n' "$INPUT_DIR"
-    printf '  Candidates   : %d file(s) larger than %s GiB, %s total\n' "$TOTAL" "$LARGER_THAN" "$(fmt_size "$total_bytes")"
+    printf '  Candidates   : %d file(s) larger than %s, %s total\n' "$TOTAL" "$(size_label "$LARGER_THAN")" "$(fmt_size "$total_bytes")"
     printf '  Encoder      : %s, %s %s, %s-bit, max height %s\n' "$(enc_name)" "$(quality_label)" "$QUALITY" "$BIT_DEPTH" \
         "$( [ "$(( 10#$MAX_HEIGHT ))" -gt 0 ] && printf '%s\n' "${MAX_HEIGHT}p" || printf '%s\n' source)"
     if [ "$HDR" = skip ]; then
@@ -2854,7 +2886,7 @@ main() {
     scan_files
     print_header
     if [ "$TOTAL" -eq 0 ]; then
-        info "Nothing to do: no matching files larger than $LARGER_THAN GiB."
+        info "Nothing to do: no matching files larger than $(size_label "$LARGER_THAN")."
         exit 0
     fi
     log "run started: $TOTAL candidate(s) in $INPUT_DIR, $(enc_name) $(quality_label)=$QUALITY height=$MAX_HEIGHT originals=$ORIGINALS"

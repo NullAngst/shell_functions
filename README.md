@@ -48,7 +48,7 @@ A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data
 | `folder_encrypt.sh` | `folder_encrypt` | Tars and GPG-encrypts a folder, `-D` reverses it. Encryption streams tar straight into gpg, so no unencrypted archive touches the disk. `-R` is bulk mode: every subdirectory of the target is handled on its own (or every `.gpg` inside it, with `-D`), and loose files in the target get moved into `loose_files/` first so they aren't left out. Asks before deleting sources, and won't extract on top of a folder that already exists. A decrypt that fails leaves nothing behind. | `gpg`, `tar`, `gzip` |
 | `pw_manager.sh` | `pw_manager` | Menu-driven password manager. Vaults are GPG-encrypted tar archives (`.gpg` single password, `.gpg2` two-layer, two passwords), unpacked to RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`) while open. Search, add, and edit entries in a TUI, import/export CSV compatible with Bitwarden and KeePassXC, per-vault locking, rolling backups with a retention period. New vaults are added to the known-vaults list on their own. RAM can still end up in swap, so if that matters to you, encrypt your swap or use zram. | `gpg`, `tar`, `gzip`; `python3` for CSV; `wl-copy` (Wayland) or `xclip`/`xsel` (X11) for clipboard |
 | `ripcd.sh` | `ripcd` | Interactive CD ripper. Pulls metadata, composers and cover art from MusicBrainz, supports multi-disc releases, offers to rip a hidden track before track 1, retries bad reads, resumes from the first failed track, writes a rip log, CUE sheet and checksums, and ReplayGain tags on FLAC. | `cdparanoia`, `curl`, `jq`, `eject`, `md5sum`; `flac` and `metaflac`, `lame`, or `oggenc` for the formats you pick |
-| `media_transcode.sh` | `media_transcode` | Batch-shrinks large video to HEVC in MKV, with optional downscaling, on CPU (libx265), NVIDIA (NVENC), or AMD/Intel (VAAPI). HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 (libplacebo on the GPU through Vulkan, or zscale on the CPU), BT.2020 SDR files are gamut mapped to BT.709. `--hdr skip` leaves them alone and logs them instead. No arguments opens a settings screen; flags or a saved profile plus `--yes` run it unattended (cron, systemd). See `media_transcode --help`, which starts with examples. | `ffmpeg`, `ffprobe`, `md5sum`; `flock` if you run more than one instance on the same library; for HDR, an ffmpeg built with libplacebo (plus a working Vulkan driver) or libzimg |
+| `media_transcode.sh` | `media_transcode` | Batch-shrinks large video to HEVC in MKV, with optional downscaling, on CPU (libx265), NVIDIA (NVENC), or AMD/Intel (VAAPI). `--larger-than` picks files by size, in GiB or in MB (`4`, `700MB`). HDR10, HLG, HDR10+ and Dolby Vision files are tone mapped to SDR BT.709 (libplacebo on the GPU through Vulkan, or zscale on the CPU), BT.2020 SDR files are gamut mapped to BT.709. `--hdr skip` leaves them alone and logs them instead. No arguments opens a settings screen; flags or a saved profile plus `--yes` run it unattended (cron, systemd). See `media_transcode --help`, which starts with examples. | `ffmpeg`, `ffprobe`, `md5sum`; `flock` if you run more than one instance on the same library; for HDR, an ffmpeg built with libplacebo (plus a working Vulkan driver) or libzimg |
 | `media_transcode_podman.sh` | `media_transcode_podman` | The same tool as `media_transcode`, but ffmpeg and ffprobe run from a podman image (`lscr.io/linuxserver/ffmpeg` by default), so GPU HEVC encoding works on distros whose ffmpeg or Mesa leave HEVC out, like openSUSE. Each call is a throwaway `podman run --rm` with no network and only the folders it works on mounted. Same options and profile keys, plus `--ffmpeg-container`. Full guide with profile examples: [media_transcode_podman_README.md](media_transcode_podman_README.md). | `podman`, `crun`, an AMD or Intel GPU, your user in the `render` and `video` groups |
 | `appimage_contain.sh` | `AppImageContain` | Runs AppImages in a bubblewrap sandbox that only sees one folder of yours, which becomes the app's home. `AppImageContain FILE DIR [-p gaming]` makes a container, no arguments opens a menu to run, add, edit or remove one. Network, X11, filtered D-Bus, shared folders, environment variables, app arguments and a menu entry are set per container. See below. | `bwrap`; `unsquashfs` (package `squashfs` or `squashfs-tools`), optional but recommended; `xdg-dbus-proxy` only for `dbus=on` |
 | `system_update.sh` | `system_update` | Finds the native package manager (apt, dnf, yum, zypper, pacman plus yay/paru for AUR, apk, xbps, emerge, eopkg, or nix), runs its full upgrade, then its cleanup only if the upgrade went through, then updates Flatpak and Snap if they're installed. On read-only-root openSUSE (MicroOS, Aeon, Kalpa) it uses `transactional-update` instead. `-l` / `--log` also appends to `/var/log/system_update.log`. | root |
@@ -57,7 +57,7 @@ A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data
 | `use_my_zsh.sh` | `use_my_zsh` | Installs zsh if it's missing, makes it the login shell for you and root, and installs the bundled `zshrc` for both. See below. | root |
 | `funcupdate.sh` | `funcupdate` | Pulls the latest scripts from this repo and redeploys them. `funcupdate` updates the system-wide install (Option B) and asks sudo for root itself, `funcupdate -u` the per-user one (Option A). `-l` / `--log` also keeps a log. | `git` |
 
-## Prerequisites
+## What you need
 
 - Linux with bash 4.4 or newer. Your login shell can be Bash or Zsh, it doesn't matter since every script runs under bash.
 - `git`, to clone the repo and for `funcupdate`.
@@ -65,7 +65,7 @@ A heads up on `shredfile` and `shredfolder`: `shred` does not reliably wipe data
 
 I'm on Kubuntu, so in my case the common ones are `sudo apt install git rsync ffmpeg gnupg screen`. Package names vary, so check yours: openSUSE calls it `gpg2` instead of `gnupg`, for example.
 
-## Installation
+## Install
 
 Pick one option. Option A installs for just your user, Option B for everyone on the machine. Both use the same layout: scripts in a `lib/shell_functions` directory, command symlinks in a `bin` directory.
 
@@ -392,3 +392,7 @@ Now every command is on your `PATH`, runs the same from Bash or Zsh, `funchelp` 
 
 - [CHANGELOG.md](CHANGELOG.md): what changed in each update, and why
 - [maintenance.md](maintenance.md): what to check every couple of months
+
+## License
+
+AGPL-3.0. The full text is in [LICENSE](LICENSE).

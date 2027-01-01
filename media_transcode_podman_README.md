@@ -80,8 +80,8 @@ Long options take a value either way, `--quality 22` or `--quality=22`. Short on
 
 - `-i`, `--input-dir DIR`
   The folder to scan. Subfolders are included, hidden folders are skipped. Required.
-- `--larger-than GIB`
-  Only files bigger than this many GiB. Decimals are fine (`1.5`), and `0` means every file. Default `20`. It's GiB, which is what most Linux file managers show: 15 GiB is about 16.1 GB.
+- `--larger-than SIZE`
+  Only files bigger than this. A plain number is GiB, and `MB` on the end makes it MiB: `15`, `1.5` or `700MB`. `0` means every file. Default `20`. Both count in 1024s, which is what most Linux file managers show: 15 GiB is about 16.1 GB. `M` and `MiB` work like `MB`, and `G`, `GB` and `GiB` are the same as a plain number.
 - `--skip-codecs LIST`
   Leave files alone whose video is already in one of these codecs, comma separated. `hevc,av1` skips anything already HEVC or AV1, which is usually what you want for a second pass. `h265` and `x265` both mean `hevc`. Default: empty, so nothing is skipped by codec.
 - `--extensions LIST`
@@ -98,7 +98,7 @@ Long options take a value either way, `--quality 22` or `--quality=22`. Short on
 - `-q`, `--quality N`
   0 to 51, lower means better quality and bigger files. On `cpu` it's CRF, which spends bits where the picture needs them. On `vaapi` it's a fixed QP, because AMD's encoder through VA-API only does constant QP. The same number doesn't give the same result on each: QP 20 looks at least as good as CRF 20 but makes bigger files. A rough guide for 720p is `cpu` 20 to 22 and `vaapi` 20 to 25. Raising it by 6 roughly halves the file size. Default `15`.
 - `--max-height N`
-  Downscale anything taller than this, keeping the aspect ratio. `720` turns 1080p and 4K into 720p. Smaller files are never upscaled, and `0` keeps every file's resolution. Default `720`.
+  Downscale anything taller than this, keeping the aspect ratio. `720` turns 1080p and 4K into 720p, `480` turns them into 480p. It goes by height alone, so a widescreen movie stored as 1920x800 comes out at 1152x480. Smaller files are never upscaled, and `0` keeps every file's resolution. Default `720`.
 - `--bit-depth 8|10`
   8-bit plays everywhere. 10-bit bands less in dark scenes and gradients, at a small cost in size, and some older TVs and boxes can't play it. Default `8`.
 - `--lossless-audio WHAT`
@@ -281,7 +281,7 @@ nano ~/.config/media_transcode_podman/tv.conf    # or whichever editor you prefe
 
 ### Example set
 
-Three profiles for three jobs:
+Four profiles for four jobs:
 
 `movies.conf`: Blu-ray and UHD remuxes down to 720p, originals deleted.
 
@@ -322,6 +322,17 @@ MAX_HEIGHT="720"
 HDR="skip"
 TEMP_DIR="/mnt/media/tmpplex/Transcoding/shrinking"
 ORIGINALS="delete"
+```
+
+`sd.conf`: 1080p files of just under 1 GB each, down to 480p. Originals are kept, so you can compare before deleting anything.
+
+```
+INPUT_DIR="/mnt/media/tmpplex/Shows"
+LARGER_THAN="700MB"
+ENCODER="vaapi"
+QUALITY="22"
+MAX_HEIGHT="480"
+ORIGINALS="keep"
 ```
 
 A file only needs the keys that differ from the defaults. Anything left out uses the built-in default (see [Options](#options)).
