@@ -98,6 +98,14 @@ ffmpeg -v error -f lavfi -i testsrc2=s=640x360:d=1 -vf format=yuv420p10le -c:v l
     -x265-params colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error \
     -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -y "$media/hdr.mkv"
 
+# A second of 1080p, for the 480p check
+ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=1 -c:v libx264 -preset ultrafast -y "$media/hd.mkv"
+# Exactly 500 MiB, and one byte more. Sparse, so they take no room, and not
+# video, which is fine: these only check which files get picked.
+mkdir -p -- "$work/sizes"
+dd if=/dev/null of="$work/sizes/at.mkv" bs=1 seek=524288000 2>/dev/null
+dd if=/dev/null of="$work/sizes/over.mkv" bs=1 seek=524288001 2>/dev/null
+
 # fresh NAME FILE...: an empty folder with copies of the clips
 fresh() {
     local d="$work/$1"; shift
@@ -188,6 +196,24 @@ for script in "$base" "$podv"; do
     d=$(fresh "$name.dry" langs.mkv)
     passes "$name: a dry run succeeds" "${run[@]}" -i "$d" "${common[@]}" -n -y
     passes "$name: a dry run writes no file" test ! -e "$d/langs_shrunk.mkv"
+
+    # Sizes for --larger-than. picked SIZE: the candidates line of a dry run
+    picked() { "${run[@]}" -i "$work/sizes" --encoder cpu --larger-than "$1" -n -y 2>/dev/null | grep 'Candidates' || true; }
+    for size in 500MB 500mb 500M 500MiB "500 MB"; do
+        passes "$name: --larger-than $size picks only the file over it" \
+            grep -q ' 1 file(s) larger than 500 MiB' <<< "$(picked "$size")"
+    done
+    passes "$name: --larger-than 499.5MB picks both" grep -q ' 2 file(s) larger than 499.5 MiB' <<< "$(picked 499.5MB)"
+    passes "$name: a plain number is still GiB" grep -q ' 2 file(s) larger than 0.4 GiB' <<< "$(picked 0.4)"
+    passes "$name: GB is the same as a plain number" grep -q ' 2 file(s) larger than 0.4 GiB' <<< "$(picked 0.4GB)"
+    for size in MB 500KB 5x 5MBB "5 00" -5MB 1,5GB ""; do
+        fails "$name: --larger-than \"$size\" is refused" "${run[@]}" -i "$d" --encoder cpu "--larger-than=$size" -n -y
+    done
+
+    d=$(fresh "$name.sd" hd.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --larger-than 0.01MB --max-height 480 --give-up-at 0 -y >/dev/null 2>&1 || true
+    same "$name: 1080p over a size in MB comes out at 480p" \
+        "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "$d/hd_shrunk.mkv" 2>&1)" "854,480"
 done
 
 # --- Base script only -------------------------------------------------------
@@ -224,6 +250,11 @@ passes "save a profile" bash "$base" -i "$d" --quality 20 --save-profile t -n -y
 passes "edit it with a flag" bash "$base" --edit-profile t --quality 22
 passes "the change is in the file" grep -qx 'QUALITY="22"' "$HOME/.config/media_transcode/t.conf"
 passes "show marks it as changed" sh -c "bash '$base' --show-profile t | grep -q '^ \\* --quality *22'"
+passes "edit it with a size in MB" bash "$base" --edit-profile t --larger-than "700 mib"
+passes "the size is saved as MB" grep -qx 'LARGER_THAN="700MB"' "$HOME/.config/media_transcode/t.conf"
+passes "a run reads it back" sh -c "bash '$base' -p t -n -y | grep -q 'larger than 700 MiB'"
+passes "edit it with a size in GB" bash "$base" --edit-profile t --larger-than 20GB
+passes "the size is saved as a plain number" grep -qx 'LARGER_THAN="20"' "$HOME/.config/media_transcode/t.conf"
 passes "list shows it" sh -c "bash '$base' --list-profiles | grep -q '^  t '"
 fails "editing a missing profile fails" bash "$base" --edit-profile nope --quality 1
 fails "remove without a terminal or --yes refuses" bash "$base" --remove-profile t </dev/null
@@ -234,6 +265,7 @@ passes "the profile is gone" test ! -e "$HOME/.config/media_transcode/t.conf"
 d=$(fresh old langs.mkv)
 passes "old -d and -m still run" bash "$base" -d "$d" -m 0 -n -y
 passes "and warn about the new names" sh -c "bash '$base' -d '$d' -m 0 -n -y 2>&1 | grep -q 'is now --input-dir'"
+passes "old -m takes MB too" sh -c "bash '$base' -i '$d' -m 1MB -n -y 2>/dev/null | grep -q 'larger than 1 MiB'"
 
 printf '\n%s passed, %s failed\n' "$pass" "$failed"
 [ "$failed" -eq 0 ]
