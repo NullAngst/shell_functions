@@ -76,6 +76,11 @@ langs() {
     ffprobe -v error -select_streams "$2" -show_entries stream_tags=language -of csv=p=0 "$1" \
         | awk '{ printf "%s%s", (NR > 1 ? "," : ""), ($0 == "" ? "-" : $0) }'
 }
+# flags FILE TYPE: language:default for each track, like "jpn:1,eng:0"
+flags() {
+    ffprobe -v error -select_streams "$2" -show_entries stream_disposition=default:stream_tags=language \
+        -of csv=p=0 "$1" | awk -F, '{ printf "%s%s:%s", (NR > 1 ? "," : ""), $2, $1 }'
+}
 
 # --- Test clips ---------------------------------------------------------------
 media="$work/media"
@@ -89,6 +94,23 @@ ffmpeg -v error -f lavfi -i testsrc=s=320x240:d=3 \
     -metadata:s:a:0 language=eng -metadata:s:a:1 language=fre -metadata:s:a:3 language=jpn \
     -metadata:s:s:0 language=eng -metadata:s:s:1 language=spa \
     -y "$media/langs.mkv"
+# Three audio tracks and two English subtitles, none of the subtitles marked
+# default. What differs is the order, and which audio is marked default.
+# main_clip NAME LANG LANG LANG FLAG FLAG FLAG
+main_clip() {
+    ffmpeg -v error -f lavfi -i testsrc=s=320x240:d=1 \
+        -f lavfi -i sine=d=1 -f lavfi -i sine=f=500:d=1 -f lavfi -i sine=f=700:d=1 -i "$media/s.srt" -i "$media/s.srt" \
+        -map 0 -map 1 -map 2 -map 3 -map 4 -map 5 -c:v libx264 -c:a flac -c:s srt \
+        -metadata:s:a:0 "language=$2" -metadata:s:a:1 "language=$3" -metadata:s:a:2 "language=$4" \
+        -metadata:s:s:0 language=eng -metadata:s:s:1 language=eng \
+        -disposition:v default -disposition:a:0 "$5" -disposition:a:1 "$6" -disposition:a:2 "$7" -disposition:s 0 \
+        -y "$media/$1.mkv"
+}
+main_clip jfirst  jpn eng fre default+original 0 0
+main_clip jsecond eng jpn fre 0 default 0
+main_clip jnoflag jpn eng fre 0 0 0
+main_clip jall    jpn eng fre default default default
+main_clip efirst  eng jpn fre default 0 0
 # Eleven minutes at a tiny bitrate: re-encoded at quality 0 it can only grow
 ffmpeg -v error -f lavfi -i "testsrc=s=160x90:d=660:r=10" -c:v libx264 -crf 51 -preset veryfast -y "$media/grow.mkv"
 # Long enough at 1080p that a slow encode is still running when it's killed
@@ -186,6 +208,23 @@ for script in "$base" "$podv"; do
     d=$(fresh "$name.twocodes" langs.mkv)
     "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 --audio-languages en,ja -y >/dev/null 2>&1 || true
     same "$name: two-letter codes match three-letter tags" "$(langs "$d/langs_shrunk.mkv" a)" "eng,-,jpn"
+
+    # The default audio track stays, and stays the default
+    d=$(fresh "$name.main" jfirst.mkv jsecond.mkv jnoflag.mkv jall.mkv efirst.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 -y > "$work/main.log" 2>&1 || true
+    same "$name: a Japanese default is kept next to English" "$(flags "$d/jfirst_shrunk.mkv" a)" "jpn:1,eng:0"
+    same "$name: also when it isn't the first track" "$(flags "$d/jsecond_shrunk.mkv" a)" "eng:0,jpn:1"
+    same "$name: with no default marked, the first track is it" "$(flags "$d/jnoflag_shrunk.mkv" a)" "jpn:1,eng:0"
+    same "$name: with all marked, the first track is it" "$(flags "$d/jall_shrunk.mkv" a)" "jpn:1,eng:1"
+    same "$name: an English default keeps English only" "$(flags "$d/efirst_shrunk.mkv" a)" "eng:1"
+    same "$name: its other flags stay too" \
+        "$(ffprobe -v error -select_streams a:0 -show_entries stream_disposition=original -of csv=p=0 "$d/jfirst_shrunk.mkv")" "1"
+    passes "$name: the plan line says so" grep -q 'Audio : 2 copied, 1 left out (fre), default track kept (jpn)' "$work/main.log"
+    same "$name: subtitles that were off stay off" "$(flags "$d/jfirst_shrunk.mkv" s)" "eng:0,eng:0"
+    same "$name: a subtitle marked default stays marked" "$(flags "$work/$name.lang/langs_shrunk.mkv" s | cut -d, -f1)" "eng:1"
+    d=$(fresh "$name.mainenc" jsecond.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 --lossless-audio aac -y >/dev/null 2>&1 || true
+    same "$name: the default survives an audio re-encode" "$(flags "$d/jsecond_shrunk.mkv" a)" "eng:0,jpn:1"
 
     d=$(fresh "$name.grow" grow.mkv)
     "${run[@]}" -i "$d" "${common[@]}" --quality 0 -y > "$work/grow.log" 2>&1 || true
