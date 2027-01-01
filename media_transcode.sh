@@ -19,7 +19,7 @@ set -euo pipefail
 # An exported CDPATH can send cd to a different folder of the same name
 unset CDPATH
 
-readonly VERSION="15"
+readonly VERSION="16"
 readonly PROG=${0##*/}
 
 if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
@@ -344,9 +344,11 @@ How to encode
                               and PCM tracks to that codec. Lossy tracks are always copied.
                               Default $LOSSLESS_AUDIO
       --audio-languages LIST  Keep only audio tracks in these languages, comma separated,
-                              like eng or eng,fre. Tracks with no language tag are always
-                              kept, and if no track is in a listed language, all audio is
-                              kept. "" keeps every track. Default $AUDIO_LANGUAGES
+                              like eng or eng,fre. The track that plays by default is kept
+                              in any language, and stays the default. Tracks with no language
+                              tag are always kept, and if no track is in a listed language,
+                              all audio is kept. "" keeps every track.
+                              Default $AUDIO_LANGUAGES
       --subtitle-languages LIST
                               The same for subtitles, except that with no match there are
                               no subtitles. "" keeps every track. Default $SUBTITLE_LANGUAGES
@@ -1147,7 +1149,8 @@ edit_item() {
         7)  prompt_int "Downscale anything taller than this, e.g. 480, 720 or 1080 (0 = keep resolution)" "$MAX_HEIGHT" 0 8640 && MAX_HEIGHT=$REPLY_VAL ;;
         8)  prompt_choice "Bit depth" "$BIT_DEPTH" 8 10 && BIT_DEPTH=$REPLY_VAL ;;
         10) printf '%s\n' "    Comma-separated codes like eng or eng,fre. Tracks with no language tag are always kept."
-            printf '%s\n' "    If no audio track is in a listed language, all audio is kept. Empty keeps every track."
+            printf '%s\n' "    The default audio track is kept in any language. If no audio track is in a listed"
+            printf '%s\n' "    language, all audio is kept. Empty keeps every track."
             while prompt_text "Audio languages to keep" "$AUDIO_LANGUAGES"; do
                 REPLY_VAL=$(norm_lang_list "$REPLY_VAL")
                 [[ $REPLY_VAL =~ ^[a-z,-]*$ ]] && { AUDIO_LANGUAGES=$REPLY_VAL; break; }
@@ -1806,19 +1809,29 @@ MAP_ARGS=(); PLAN_AUDIO=""; PLAN_SUBS=""
 build_stream_args() {
     local i=0 oi=1 idx type codec ch br a_copy=0 a_enc=0 s_copy=0 s_conv=0 att=0
     local enc_from=() dropped=() lang a_left=() s_left=() a_list=$AUDIO_LANGUAGES a_all=0 a_kept=0
-    MAP_ARGS=()
+    local a_main="" a_first="" a_main_kept=""
+    # ffmpeg carries each track's flags over by itself. But when no kept track
+    # of a type is marked default, it marks the first one, which turns on
+    # subtitles that were off. Setting any flag by hand stops that, and the
+    # video is the one track where "default" is always right.
+    MAP_ARGS=(-disposition:0 default)
+    # a_main is the audio track a player starts with: the first one marked
+    # default, or the first one when none is
+    while [ -n "${P[streams.stream.$i.index]:-}" ]; do
+        if [ "${P[streams.stream.$i.codec_type]:-}" = audio ]; then
+            a_all=$(( a_all + 1 ))
+            [ -n "$a_first" ] || a_first=$i
+            if [ -z "$a_main" ] && [ "${P[streams.stream.$i.disposition.default]:-0}" = 1 ]; then a_main=$i; fi
+            if lang_listed "${P[streams.stream.$i.tags.language]:-}" "$a_list"; then a_kept=$(( a_kept + 1 )); fi
+        fi
+        i=$(( i + 1 ))
+    done
+    i=0
+    a_main=${a_main:-$a_first}
     # When no audio track is in a listed language, keep all the audio rather
     # than leave the file silent or with only whatever happened to be untagged
-    if [ -n "$a_list" ]; then
-        while [ -n "${P[streams.stream.$i.index]:-}" ]; do
-            if [ "${P[streams.stream.$i.codec_type]:-}" = audio ]; then
-                a_all=$(( a_all + 1 ))
-                lang_listed "${P[streams.stream.$i.tags.language]:-}" "$a_list" && a_kept=$(( a_kept + 1 ))
-            fi
-            i=$(( i + 1 ))
-        done
-        i=0
-        if [ "$a_all" -gt 0 ] && [ "$a_kept" -eq 0 ]; then a_list=""; a_left=("none in $AUDIO_LANGUAGES, so all kept"); fi
+    if [ -n "$a_list" ] && [ "$a_all" -gt 0 ] && [ "$a_kept" -eq 0 ]; then
+        a_list=""; a_left=("none in $AUDIO_LANGUAGES, so all kept")
     fi
     while [ -n "${P[streams.stream.$i.index]:-}" ]; do
         idx=${P[streams.stream.$i.index]}
@@ -1826,7 +1839,8 @@ build_stream_args() {
         codec=${P[streams.stream.$i.codec_name]:-unknown}
         lang=${P[streams.stream.$i.tags.language]:-}
         if [ "$type" = audio ] && ! lang_wanted "$lang" "$a_list"; then
-            a_left+=("$lang"); i=$(( i + 1 )); continue
+            if [ "$i" != "$a_main" ]; then a_left+=("$lang"); i=$(( i + 1 )); continue; fi
+            a_main_kept=$lang
         fi
         if [ "$type" = subtitle ] && ! lang_wanted "$lang" "$SUBTITLE_LANGUAGES"; then
             s_left+=("$lang"); i=$(( i + 1 )); continue
@@ -1834,6 +1848,8 @@ build_stream_args() {
         case $type in
             audio)
                 MAP_ARGS+=(-map "0:$idx")
+                # + adds to the flags it has, like "original" or "dub"
+                [ "$i" != "$a_main" ] || MAP_ARGS+=("-disposition:$oi" +default)
                 if [ "$LOSSLESS_AUDIO" != keep ] && is_lossless_audio "$codec" "${P[streams.stream.$i.profile]:-}"; then
                     ch=${P[streams.stream.$i.channels]:-2}
                     [[ $ch =~ ^[0-9]+$ ]] || ch=2
@@ -1878,6 +1894,7 @@ build_stream_args() {
     elif [ "${#a_left[@]}" -ne 0 ]; then
         parts+=("${#a_left[@]} left out ($(uniq_join "${a_left[@]}"))")
     fi
+    [ -z "$a_main_kept" ] || parts+=("default track kept ($a_main_kept)")
     PLAN_AUDIO=$(join_parts "${parts[@]}")
     parts=()
     [ "$s_copy" -ne 0 ] && parts+=("$s_copy copied")

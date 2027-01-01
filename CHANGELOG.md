@@ -2,6 +2,15 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
+## 2027.01.01 - media_transcode keeps the default audio track
+
+* Changed media_transcode and media_transcode_podman to keep the default audio track in any language, and to keep it as the default. That's the first track marked default, or the first audio track if none is. The plan line says so, like `Audio : 2 copied, 1 left out (fre), default track kept (jpn)`.
+* Changed both scripts to version 16.
+* Fixed subtitles turning on by themselves in new files. When a file had two or more subtitle tracks left and none was marked default, ffmpeg marked the first one.
+* Added 20 checks to `tests/media_transcode_test.sh` for both.
+
+Why: With the default languages, a Japanese film with an English dub lost its Japanese audio.
+
 ## 2027.01.01 - MB sizes in media_transcode, docs in the Better Changelogs layout
 
 * Added sizes in MB to `--larger-than` in media_transcode and media_transcode_podman, like `--larger-than 700MB`. It works in profiles and the settings screen too. MB means MiB (1024 x 1024 bytes), the same way a plain number still means GiB. `M` and `MiB` work, and so do `GB`, `G` and `GiB`.
