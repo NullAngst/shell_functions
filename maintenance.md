@@ -38,7 +38,7 @@ Lint:
 
 Tests. CI runs 2 to 10 on every push to main and every pull request, so a green check on GitHub covers them for the runner's tool versions, but not for yours:
 
-5. media_transcode: `bash tests/media_transcode_test.sh`. It makes its own clips and its own throwaway home, takes about a minute, and should end with `0 failed`. Without ffmpeg and libx265 it skips itself. It runs the podman variant through a stand-in podman, so it can't check the image, the GPU or the newer ffmpeg in it. Steps 15 to 17 cover those by hand.
+5. media_transcode: `bash tests/media_transcode_test.sh`. It makes its own clips and its own throwaway home, takes a minute or two, and should end with `0 failed`. Without ffmpeg and libx265 it skips itself. It runs the podman variant through a stand-in podman, so it can't check the image, the GPU or the newer ffmpeg in it. Steps 15 to 17 cover those by hand.
 6. The smaller commands: `bash tests/small_tools_test.sh`. It should end with `0 failed`. It runs cleandir, vcp, vmv, scrmgr, the shred scripts, moveav, sort_by_type, decode, ffile, the encrypt scripts, unpack, 2flac and `funcupdate -u` on files in a temp folder, and skips parts whose tools you don't have.
 7. What can't be run start to finish: `bash tests/functions_test.sh`. It should end with `0 failed`. It covers functions out of pw_manager, ripcd, use_my_zsh and system_update, and the prompts from both rc files.
 8. The sudo handling: `bash tests/sudo_reexec_test.sh && bash tests/sudo_wrapper_test.sh`. No check should fail.

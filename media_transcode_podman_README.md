@@ -111,6 +111,8 @@ Long options take a value either way, `--quality 22` or `--quality=22`. Short on
   The same for subtitles, except that with no match the file gets no subtitles, apart from untagged ones. A default subtitle in another language isn't kept. Subtitles that weren't marked default in the original aren't in the new file either. `""` keeps every track. Default `eng`.
 - `--give-up-at PCT`
   Stop and keep the original if the new file gets this big, as a percentage of the original's size. Two checks: the size is projected from progress at 10% and again at 25% of the way through, and the encode stops early if the projection reaches the limit; and ffmpeg is capped at the limit itself, for files that only grow later on. Either way the file goes on a no-gain list so later runs skip it. The projection needs at least a minute of encoded video, so files under about ten minutes only get the second check. `0` means never give up. Default `90`.
+- `--use-if-cleaned yes|no`
+  With `yes`, a file that loses at least one audio or subtitle track to `--audio-languages` or `--subtitle-languages` is used at any size below the original's, so one that lands at 91% without its nine dubs still replaces the original. Both checks above then go by the original's full size, and a new file that isn't smaller is never used. Files with nothing to leave out still go by `--give-up-at`. One small subtitle track is enough to count, so you can end up with a re-encoded video for a few percent of space. A dry run (`-n`) shows a `Size` line for every file it applies to. Files already on the no-gain list get one more try if it applies to them. It does nothing with `--give-up-at 0`. In the settings screen it's part of "Give up at". Default `no`.
 
 ### HDR sources
 
@@ -418,7 +420,7 @@ Detach with Ctrl+b then d, come back with `tmux attach -t shrink`.
 - `~/.config/media_transcode_podman/*.conf`: profiles
 - `~/.local/state/media_transcode_podman/transcode.log`: one line per file, per run
 - `~/.local/state/media_transcode_podman/ffmpeg-logs/`: ffmpeg's output for files that failed, and for files where GPU decode failed (`..._gpu_decode_failed.log`)
-- `<input dir>/.media_transcode/`: per-file locks and the no-gain list. Delete a line from `no-gain.list` to try that file again.
+- `<input dir>/.media_transcode/`: per-file locks and the no-gain list. Delete a file's lines from `no-gain.list` to try it again. `100%` after a name means the new file wasn't smaller than the original, so `--use-if-cleaned` won't retry it.
 - `<input dir>/_HDR_files_to_check.log`: HDR files skipped with `--hdr skip`
 
 ## Troubleshooting
@@ -428,6 +430,7 @@ Detach with Ctrl+b then d, come back with `tmux attach -t shrink`.
 - **"libplacebo is not usable (on its own: No `vkGetInstanceProcAddr` ...; with ffmpeg's Vulkan device: ... Invalid argument)".** This is the linuxserver image as of December 2026, not your setup. Its libplacebo (7.360.1) was built without linking the Vulkan loader, so it can't start Vulkan by itself. It's also older than API 365, which the image's ffmpeg needs before it can share its own Vulkan device. HDR then goes through zscale on the CPU. The frame is downscaled first, so the tone mapping itself runs at the output size, but it's still slower than libplacebo. Once the image ships libplacebo 7.365 or newer (7.387 is out), the start-up test passes on its own, since the image is pulled every run. You can check the version with `podman run --rm --entrypoint /usr/local/bin/ffmpeg lscr.io/linuxserver/ffmpeg:latest -hide_banner -v verbose -init_hw_device vulkan=vk -filter_hw_device vk -f lavfi -i testsrc -vf libplacebo -frames:v 1 -f null - 2>&1 | grep "Initialized libplacebo"`. Any other reason in the message usually means the container can't reach Vulkan through `/dev/dri`, so check setup step 5.
 - **"[not in this ffmpeg build]" next to the encoder.** The image failed to start or is missing that encoder. Run `podman run --rm --entrypoint /usr/local/bin/ffmpeg lscr.io/linuxserver/ffmpeg:latest -hide_banner -encoders | grep hevc`.
 - **Files come out bigger than expected.** Raise `--quality` by 2 or 3, and consider `--lossless-audio eac3`. `--give-up-at` already stops files that won't shrink.
+- **"Not worth it" on a file with a lot of extra tracks.** The new file came out smaller, but not by enough. `--use-if-cleaned yes` uses it anyway.
 - **Run with sudo, and your profiles are gone.** Profiles live in the home folder of whoever runs it, and under sudo that's `/root`. Run it as your user.
 
 Tradeoffs worth knowing: each ffmpeg call starts a container, which adds about a second. That's nothing next to an encode, but it adds up on a dry run over thousands of files. The pull at start needs the registry. If it can't be reached, the copy on disk is used, with a warning.

@@ -12,7 +12,7 @@
 # plumbing, not the image or a GPU.
 #
 # Nothing here touches your real home folder: HOME points into a temp folder.
-# Takes about a minute.
+# Takes a minute or two.
 #
 # Run it from anywhere: bash tests/media_transcode_test.sh
 
@@ -116,6 +116,13 @@ main_clip jmixed  jpn und eng default 0 0
 main_clip jnone   jpn fre spa default 0 0
 # Eleven minutes at a tiny bitrate: re-encoded at quality 0 it can only grow
 ffmpeg -v error -f lavfi -i "testsrc=s=160x90:d=660:r=10" -c:v libx264 -crf 51 -preset veryfast -y "$media/grow.mkv"
+# The same with a French track to leave out, which is too small to make up for
+# it. Both tracks run the full length, like a real file's: ffmpeg 7 and 8
+# report the time of the track that's furthest behind, so one that ended after
+# a second would hold the progress there.
+ffmpeg -v error -i "$media/grow.mkv" -f lavfi -i sine=d=660:r=8000 -f lavfi -i sine=d=660:r=8000 \
+    -map 0 -map 1 -map 2 -c:v copy -c:a aac -b:a 8k \
+    -metadata:s:a:0 language=eng -metadata:s:a:1 language=fre -y "$media/growfre.mkv"
 # Long enough at 1080p that a slow encode is still running when it's killed
 ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=30 -c:v libx264 -preset ultrafast -y "$media/long.mkv"
 # HDR10 (PQ, BT.2020)
@@ -251,6 +258,55 @@ for script in "$base" "$podv"; do
     passes "$name: nothing is left behind" test ! -e "$d/grow_shrunk.mkv"
     passes "$name: it goes on the no-gain list" grep -q 'grow.mkv' "$d/.media_transcode/no-gain.list"
 
+    # --use-if-cleaned. At --give-up-at 1 every new file is too big, so what
+    # gets through does so because of the flag. langs.mkv loses fre and jpn
+    # audio and spa subtitles, hd.mkv has nothing to lose.
+    d=$(fresh "$name.cleaned" langs.mkv hd.mkv)
+    list="$d/.media_transcode/no-gain.list"
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 1 -y > "$work/cleaned1.log" 2>&1 || true
+    passes "$name: without the flag, a cleaned file past the limit isn't used" test ! -e "$d/langs_shrunk.mkv"
+    passes "$name: it's listed without 100%" grep -q 'langs\.mkv$' "$list"
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 1 -y > "$work/cleaned2.log" 2>&1 || true
+    same "$name: without the flag, listed files are skipped" \
+        "$(grep -c 'did not shrink enough on an earlier run' "$work/cleaned2.log")" "2"
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 1 --use-if-cleaned yes -n -y > "$work/cleaned3.log" 2>&1 || true
+    passes "$name: a dry run says the flag applies" \
+        grep -q 'Size  : used if smaller than the original, since 3 track(s) are left out' "$work/cleaned3.log"
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 1 --use-if-cleaned yes -y > "$work/cleaned4.log" 2>&1 || true
+    passes "$name: with the flag, the listed file is tried again" grep -q 'Retry : did not shrink enough' "$work/cleaned4.log"
+    same "$name: and used, without the extra tracks" "$(langs "$d/langs_shrunk.mkv" a 2>&1)" "eng,-"
+    passes "$name: it's smaller than the original" \
+        test "$(wc -c < "$d/langs_shrunk.mkv")" -lt "$(wc -c < "$d/langs.mkv")"
+    passes "$name: the result says why" grep -q 'over 1%, used since 3 track(s) were left out' "$work/cleaned4.log"
+    same "$name: a listed file with nothing to leave out stays skipped" \
+        "$(grep -c 'did not shrink enough on an earlier run (see' "$work/cleaned4.log")" "1"
+    passes "$name: and has no new file" test ! -e "$d/hd_shrunk.mkv"
+
+    d=$(fresh "$name.replace" langs.mkv)
+    was=$(wc -c < "$d/langs.mkv")
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 1 --use-if-cleaned yes --originals delete --output-suffix "" -y >/dev/null 2>&1 || true
+    same "$name: with originals deleted, the new file takes its name" "$(langs "$d/langs.mkv" a)" "eng,-"
+    passes "$name: and it's smaller" test "$(wc -c < "$d/langs.mkv")" -lt "$was"
+
+    d=$(fresh "$name.notclean" langs.mkv hd.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 1 --use-if-cleaned yes --audio-languages kor --subtitle-languages "" \
+        -y > "$work/notclean.log" 2>&1 || true
+    same "$name: with every track kept, the flag changes nothing" \
+        "$(grep -c 'output hit 1% of the source size' "$work/notclean.log")" "2"
+
+    # At this quality it grows to two or three times its size. Much more, and it
+    # could reach the original's size before the check at 10% gets a look.
+    d=$(fresh "$name.growfre" growfre.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --quality 12 --use-if-cleaned yes -y > "$work/growfre.log" 2>&1 || true
+    passes "$name: a cleaned file on track to grow is stopped early" grep -q 'on track to pass the source size' "$work/growfre.log"
+    passes "$name: its original is kept" test -f "$d/growfre.mkv" -a ! -e "$d/growfre_shrunk.mkv"
+    passes "$name: it's listed with 100%" grep -q 'growfre\.mkv.100%$' "$d/.media_transcode/no-gain.list"
+    "${run[@]}" -i "$d" "${common[@]}" --quality 12 --use-if-cleaned yes -y > "$work/growfre2.log" 2>&1 || true
+    passes "$name: so the flag doesn't try it twice" grep -q 'did not shrink enough on an earlier run' "$work/growfre2.log"
+    "${run[@]}" -i "$d" "${common[@]}" --quality 12 -y > "$work/growfre3.log" 2>&1 || true
+    passes "$name: nor does a run without the flag" grep -q 'did not shrink enough on an earlier run' "$work/growfre3.log"
+    fails "$name: --use-if-cleaned takes only yes or no" "${run[@]}" -i "$d" --encoder cpu --use-if-cleaned maybe -n -y
+
     d=$(fresh "$name.dry" langs.mkv)
     passes "$name: a dry run succeeds" "${run[@]}" -i "$d" "${common[@]}" -n -y
     passes "$name: a dry run writes no file" test ! -e "$d/langs_shrunk.mkv"
@@ -313,6 +369,8 @@ passes "the size is saved as MB" grep -qx 'LARGER_THAN="700MB"' "$HOME/.config/m
 passes "a run reads it back" sh -c "bash '$base' -p t -n -y | grep -q 'larger than 700 MiB'"
 passes "turn off keeping the default track" bash "$base" --edit-profile t --keep-default-audio off
 passes "it's saved as no" grep -qx 'KEEP_DEFAULT_AUDIO="no"' "$HOME/.config/media_transcode/t.conf"
+passes "turn on using cleaned files" bash "$base" --edit-profile t --use-if-cleaned on
+passes "it's saved as yes" grep -qx 'USE_IF_CLEANED="yes"' "$HOME/.config/media_transcode/t.conf"
 passes "edit it with a size in GB" bash "$base" --edit-profile t --larger-than 20GB
 passes "the size is saved as a plain number" grep -qx 'LARGER_THAN="20"' "$HOME/.config/media_transcode/t.conf"
 passes "list shows it" sh -c "bash '$base' --list-profiles | grep -q '^  t '"

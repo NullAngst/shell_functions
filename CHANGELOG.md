@@ -2,6 +2,16 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
+## 2027.01.01 - media_transcode uses smaller files that lost extra tracks
+
+* Added `--use-if-cleaned yes|no` to media_transcode and media_transcode_podman, also as a question under "Give up at" in the settings screen and as `USE_IF_CLEANED` in profiles. With `yes`, a file that loses at least one audio or subtitle track to the language options is used at any size below the original's, even past `--give-up-at`. A new file that isn't smaller is never used, and files with nothing to leave out still go by `--give-up-at`. `no` is the default and works as before.
+* Added a retry for files an earlier run put on the no-gain list. With `--use-if-cleaned yes`, the ones it applies to get one more try. If the new file still isn't smaller, the list says `100%` after the name and they stay skipped.
+* Added a `Size` line to the plan for files it applies to, so a dry run shows which ones. The result line says when a file was only used because of it, like `(94%) in 00:00:12; over 90%, used since 10 track(s) were left out`.
+* Added 40 checks to `tests/media_transcode_test.sh` for it.
+* Changed both scripts to version 18.
+
+Why: A file with ten audio tracks that came out at 91% was thrown away, and the original stayed with every track still in it.
+
 ## 2027.01.01 - media_transcode toggle for the default audio track
 
 * Added `--keep-default-audio yes|no` to media_transcode and media_transcode_podman, also as a question under "Languages" in the settings screen and as `KEEP_DEFAULT_AUDIO` in profiles. `yes` is the default and works as before. `no` keeps only tracks in the listed languages or with no language tag.
