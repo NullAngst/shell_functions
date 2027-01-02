@@ -123,6 +123,14 @@ ffmpeg -v error -f lavfi -i "testsrc=s=160x90:d=660:r=10" -c:v libx264 -crf 51 -
 ffmpeg -v error -i "$media/grow.mkv" -f lavfi -i sine=d=660:r=8000 -f lavfi -i sine=d=660:r=8000 \
     -map 0 -map 1 -map 2 -c:v copy -c:a aac -b:a 8k \
     -metadata:s:a:0 language=eng -metadata:s:a:1 language=fre -y "$media/growfre.mkv"
+# Shrinks to about half. Its two subtitle tracks have a line each near the
+# start and one later on, which is what threw the 10% check off in ffmpeg 7
+# and 8 (see progress_meter).
+printf '1\n00:01:00,000 --> 00:01:02,000\nhi\n\n2\n00:01:20,000 --> 00:01:22,000\nhi\n' > "$media/a.srt"
+printf '1\n00:00:05,000 --> 00:00:07,000\nhi\n\n2\n00:07:00,000 --> 00:07:02,000\nhi\n' > "$media/b.srt"
+ffmpeg -v error -f lavfi -i "testsrc2=s=160x90:d=660:r=10" -i "$media/a.srt" -i "$media/b.srt" -map 0 -map 1 -map 2 \
+    -c:v libx264 -crf 12 -preset ultrafast -c:s copy -metadata:s:s:0 language=eng -metadata:s:s:1 language=eng \
+    -y "$media/sparse.mkv"
 # Long enough at 1080p that a slow encode is still running when it's killed
 ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=30 -c:v libx264 -preset ultrafast -y "$media/long.mkv"
 # HDR10 (PQ, BT.2020)
@@ -183,6 +191,29 @@ done
 exec "${ep##*/}" "${args[@]}"
 SHIM
 chmod +x "$work/bin/podman"
+
+# --- The progress meter on its own ---------------------------------------------------
+# meter SCRIPT LIMIT RATE KB_PER_FRAME TIMES: run progress_meter on made-up
+# ffmpeg progress for a 600 second file at 10 fps, one update every 300
+# frames. TIMES is what it says for out_time_us: "right", or how ffmpeg 7 and 8
+# get it wrong: "old" sits at 5 seconds, then jumps to 80 at 420, and "none"
+# is N/A all the way. Prints STOPPED if it would have stopped the encode.
+meter() {
+    {
+        printf 'set -euo pipefail\n'
+        for f in fmt_hms fmt_size progress_meter; do sed -n -e "/^$f() {.*}\$/p" -e "/^$f() {\$/,/^}/p" "$1"; done
+        printf 'trap "printf STOPPED" USR2\n'
+        printf 'progress_meter 600000000 "%s" "%s"\n' "$2" "$3"
+    } > "$work/meter.sh"
+    awk -v kb="$4" -v times="$5" 'BEGIN {
+        for (f = 300; f <= 6000; f += 300) {
+            s = f / 10; t = s * 1000000
+            if (times == "old") t = (s < 420) ? 5000000 : 80000000
+            if (times == "none") t = "N/A"
+            printf "frame=%d\ntotal_size=%d\nout_time_us=%s\nspeed=N/A\nprogress=%s\n", f, f * kb * 1024, t, (f == 6000 ? "end" : "continue")
+        }
+    }' | bash "$work/meter.sh" 2>&1
+}
 
 # --- Both scripts ----------------------------------------------------------------
 for script in "$base" "$podv"; do
@@ -257,6 +288,22 @@ for script in "$base" "$podv"; do
     passes "$name: a file on track to grow is stopped early" grep -q 'At 10% it is on track' "$work/grow.log"
     passes "$name: nothing is left behind" test ! -e "$d/grow_shrunk.mkv"
     passes "$name: it goes on the no-gain list" grep -q 'grow.mkv' "$d/.media_transcode/no-gain.list"
+
+    d=$(fresh "$name.sparse" sparse.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --quality 28 -y > "$work/sparse.log" 2>&1 || true
+    passes "$name: sparse subtitles don't get a shrinking file rejected" test -f "$d/sparse_shrunk.mkv"
+    passes "$name: and its progress reaches the end" grep -qE '^ *(9[0-9]|100)\.[0-9]%' "$work/sparse.log"
+    # 6000 KB when it's done
+    for t in right old none; do
+        fails "$name: progress time $t: on track for 86% carries on" grep -q STOPPED <<< "$(meter "$script" 7168000 10/1 1 "$t")"
+        passes "$name: progress time $t: on track for twice the size stops" \
+            grep -qE 'At 10%.*STOPPED|STOPPED.*At 10%' <<< "$(meter "$script" 7168000 10/1 2.4 "$t" | tr '\n' ' ')"
+    done
+    fails "$name: a wrong time leaves room for a wrong frame rate" \
+        grep -q STOPPED <<< "$(meter "$script" 7168000 10/1 1.3 old)"
+    passes "$name: a right one doesn't need to" grep -q STOPPED <<< "$(meter "$script" 7168000 10/1 1.3 right)"
+    fails "$name: a wrong time and no frame rate leaves it to the size cap" \
+        grep -q STOPPED <<< "$(meter "$script" 7168000 0/0 2.4 old)"
 
     # --use-if-cleaned. At --give-up-at 1 every new file is too big, so what
     # gets through does so because of the flag. langs.mkv loses fre and jpn
