@@ -2,6 +2,22 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
+## 2027.01.01 - New command, pack
+
+* BREAKING: unpack no longer puts a folder inside a folder of the same name. An archive that only holds `docs/` used to come out as `docs/docs/`, and now it's `docs/`. The same goes for a single file. If you have a script that looks in the inner folder, take one level off its path.
+* SECURITY: unpack refuses zpaq archives with `../` in their file names, since zpaq follows those out of the folder it's told to use.
+* Added `pack`, which packs a file or folder with zpaq (smallest) or with xz or bzip3 (fast), and shows an estimated size and time for both before you pick.
+* Added a check to pack that unpacks the finished archive and compares it with the original. Only then does it ask about deleting, and it keeps an original that changed in the meantime.
+* Added checksums to pack: one for every file inside the archive, and one for the archive itself. It asks about both.
+* Added `-e` to pack to encrypt with a password, and `-s SIZE` to split into parts.
+* Added tar.zpaq, tar.bz3 and bz3 to unpack, along with what `pack -e` makes.
+* Added checking of pack's checksums to unpack. If something doesn't match, it names the files and keeps the archive.
+* Added `tests/pack_test.sh`, which packs and unpacks real files in every mode. CI runs it.
+* Changed unpack to join parts like `docs.tar.xz.001` by itself instead of with 7z, and to say which one is missing.
+* Changed unpack to keep the exact permissions of files in tar.xz archives, where your umask used to take some away.
+
+Why: unpack had nothing to go with it for making archives, and deleting the original by hand meant trusting the archive without checking it.
+
 ## 2027.01.01 - media_transcode uses smaller files that lost extra tracks
 
 * Added `--use-if-cleaned yes|no` to media_transcode and media_transcode_podman, also as a question under "Give up at" in the settings screen and as `USE_IF_CLEANED` in profiles. With `yes`, a file that loses at least one audio or subtitle track to the language options is used at any size below the original's, even past `--give-up-at`. A new file that isn't smaller is never used, and files with nothing to leave out still go by `--give-up-at`. `no` is the default and works as before.

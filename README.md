@@ -24,7 +24,8 @@ Every command is the file name without `.sh`, unless the file has a `COMMANDS:` 
 |---|---|---|---|
 | `vmv.sh` | `vmv` | Verbose move via `rsync`. Removes source files as they transfer, then deletes source directories left empty. Refuses to move something to where it already is. `vmv <src> [src...] <dest>` | `rsync` |
 | `vcp.sh` | `vcp` | Verbose copy via `rsync`, skipping files that already exist at the destination. `vcp <src> [src...] <dest>` | `rsync` |
-| `unpack.sh` | `unpack` | Extracts archives into a folder of their own, then deletes the source on success. Everything that comes out is searched, subfolders included, for archives inside archives. Handles tar, tar.gz/tgz, tar.bz2/tbz2/tbz, tar.xz/txz, tar.zst/tzst, zip, rar, 7z, bare gz/bz2/xz/zst, and split sets (`.partN.rar`, `.rNN`, `.zNN`, `.zip.NNN`, `.7z.NNN`, `name.tar.001`). Given a directory it unpacks the archives directly inside it, `-r` searches its subfolders too. `-k` keeps sources, `-n` is a dry run, `-v` shows extractor output, `-d N` caps nesting depth (default 8). | `tar`, plus `gzip`/`bzip2`/`xz`/`zstd`, `unrar` or `7z`, and `7z`/`7zz`/`7za`, only for the formats it actually hits |
+| `pack.sh` | `pack` | Packs a file or folder into the smallest archive it can, checks it by unpacking it again, then asks if you want the original deleted. `pack <path> [more...]` asks the rest as it goes: smallest (zpaq) or fast (xz or bzip3), checksums inside, a checksum of the archive. `-e` encrypts, `-s 700MB` splits. See below. | `tar`, `zpaq` for smallest, `xz` and/or `bzip3` for fast, `gpg` only for `-e` |
+| `unpack.sh` | `unpack` | Extracts archives into a folder of their own, then deletes the source on success. An archive that only holds a folder or file with its own name comes out without the extra folder around it. Checksums from `pack` are checked without asking. Everything that comes out is searched, subfolders included, for archives inside archives. Handles tar, tar.gz/tgz, tar.bz2/tbz2/tbz, tar.xz/txz, tar.zst/tzst, tar.bz3, tar.zpaq, zip, rar, 7z, bare gz/bz2/xz/zst/bz3, what `pack -e` encrypts, and split sets (`.partN.rar`, `.rNN`, `.zNN`, `.zip.NNN`, `.7z.NNN`, `name.tar.001`). Given a directory it unpacks the archives directly inside it, `-r` searches its subfolders too. `-k` keeps sources, `-n` is a dry run, `-v` shows extractor output, `-d N` caps nesting depth (default 8). | `tar`, plus `gzip`/`bzip2`/`xz`/`zstd`/`bzip3`/`zpaq`, `gpg`, `unrar` or `7z`, and `7z`/`7zz`/`7za`, only for the formats it actually hits |
 | `scrmgr.sh` | `scrmgr` | One entry point for GNU `screen`: `scrmgr start <name>`, `resume <name>`, `kill <name>`, `list`, `wipe`. Names have to match in full, so `kill web` never takes `webserver` down. | `screen` |
 | `moveav.sh` | `moveav` | Sorts files into `images/`, `videos/`, and `audio/` subfolders by extension. `moveav [-R] [dir]`, `-R` sorts each subdirectory on its own. A name that's already taken gets a `_1`, `_2`, ... suffix instead of being overwritten. TypeScript files (`.ts`, `.mts`) stay where they are. | `file` (optional, without it TypeScript counts as video) |
 | `shredfile.sh` | `shredfile` | `shred -vzu` on one file after a confirmation prompt. | `shred` (coreutils) |
@@ -211,6 +212,40 @@ Option A: `find ~/.local/bin -maxdepth 1 -type l -lname "$HOME/.local/lib/shell_
 Option B: `sudo find /usr/local/bin -maxdepth 1 -type l -lname '/usr/local/lib/shell_functions/*' -delete && sudo rm -rf /usr/local/lib/shell_functions`
 
 Both only remove symlinks that point into the install directory, so nothing else in your `bin` gets caught.
+
+## Packing and unpacking with pack and unpack
+
+```
+pack ~/Projects/docs
+unpack docs.tar.zpaq
+```
+
+`pack` shows an estimated size and time for both kinds of compression before you pick:
+
+- **Smallest** is `zpaq -m5`. On a mixed 212 MB test set it came out 17% smaller than `xz -9e`. It's slow, and just as slow to unpack, so a big folder can take hours.
+- **Fast** runs `xz -9e` and `bzip3` at the same time and keeps the smaller one. bzip3 tends to win on text, xz on programs.
+
+Neither does much for video, JPEGs or files that are already zipped.
+
+What it does to keep your files safe:
+
+- The finished archive is unpacked again and compared before it asks about deleting. With zpaq that takes as long as the packing did.
+- Right before deleting, it looks at the original once more, and keeps it if anything was added, removed or changed in the meantime.
+- It never writes over anything. If `docs.tar.zpaq` is taken, you get `docs_1.tar.zpaq`.
+
+Things to know:
+
+- It needs free space next to the archive while it works, up to twice the size of the original, or three times with `-e` or `-s`.
+- Permissions, dates, symlinks, hard links and empty folders are kept. Owners are too, but only root can set them when unpacking. ACLs and extended attributes are not kept. BusyBox's `tar` doesn't set the dates of folders and symlinks when it unpacks.
+- zpaq takes about 850 MB of RAM per thread, for unpacking as well.
+- With `-e`, A LOST PASSWORD MEANS A LOST ARCHIVE. The file name stays readable. An unencrypted copy is on the disk while it works, and it's deleted afterward, not shredded.
+- In a script, set every answer with a flag, or use `-y`. Without a terminal to ask on, it stops and says what's missing. `pack -h` lists them all.
+
+`unpack` checks the checksums `pack` made, the one next to the archive before opening it and the ones inside right after. If something doesn't match, it names the files and keeps the archive. Then it opens any archives it finds inside, as it always has, and deletes those. If you want to run `sha256sum -c docs.sha256` by hand later, use `unpack -k`, which keeps them.
+
+It opens `.gpg` files only when they have the names `pack` gives them and you name them yourself. `pw_manager` vaults and `folder_encrypt` files are left alone.
+
+To open an archive without `unpack`: `zpaq x docs.tar.zpaq -to out`, then `tar -xpf out/docs.tar`. Parts join with `cat docs.tar.zpaq.* > docs.tar.zpaq`, once the `.sha256` is out of the way.
 
 ## Sandboxing AppImages with AppImageContain
 
