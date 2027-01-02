@@ -24,7 +24,7 @@ Every command is the file name without `.sh`, unless the file has a `COMMANDS:` 
 |---|---|---|---|
 | `vmv.sh` | `vmv` | Verbose move via `rsync`. Removes source files as they transfer, then deletes source directories left empty. Refuses to move something to where it already is. `vmv <src> [src...] <dest>` | `rsync` |
 | `vcp.sh` | `vcp` | Verbose copy via `rsync`, skipping files that already exist at the destination. `vcp <src> [src...] <dest>` | `rsync` |
-| `pack.sh` | `pack` | Packs a file or folder into the smallest archive it can, checks it by unpacking it again, then asks if you want the original deleted. `pack <path> [more...]` asks the rest as it goes: smallest (zpaq) or fast (xz or bzip3), checksums inside, a checksum of the archive. `-e` encrypts, `-s 700MB` splits. See below. | `tar`, `zpaq` for smallest, `xz` and/or `bzip3` for fast, `gpg` only for `-e` |
+| `pack.sh` | `pack` | Packs a file or folder into the smallest archive it can, checks it by unpacking it again, then asks if you want the original deleted. `pack` alone opens a screen with all the settings, and `pack <path> [more...]` asks as it goes: smallest (zpaq) or fast (xz or bzip3), checksums inside, a checksum of the archive. `-e` encrypts, `-s 700MB` splits. See below. | `tar`, `zpaq` for smallest, `xz` and/or `bzip3` for fast, `gpg` only for `-e` |
 | `unpack.sh` | `unpack` | Extracts archives into a folder of their own, then deletes the source on success. An archive that only holds a folder or file with its own name comes out without the extra folder around it. Checksums from `pack` are checked without asking. Everything that comes out is searched, subfolders included, for archives inside archives. Handles tar, tar.gz/tgz, tar.bz2/tbz2/tbz, tar.xz/txz, tar.zst/tzst, tar.bz3, tar.zpaq, zip, rar, 7z, bare gz/bz2/xz/zst/bz3, what `pack -e` encrypts, and split sets (`.partN.rar`, `.rNN`, `.zNN`, `.zip.NNN`, `.7z.NNN`, `name.tar.001`). Given a directory it unpacks the archives directly inside it, `-r` searches its subfolders too. `-k` keeps sources, `-n` is a dry run, `-v` shows extractor output, `-d N` caps nesting depth (default 8). | `tar`, plus `gzip`/`bzip2`/`xz`/`zstd`/`bzip3`/`zpaq`, `gpg`, `unrar` or `7z`, and `7z`/`7zz`/`7za`, only for the formats it actually hits |
 | `scrmgr.sh` | `scrmgr` | One entry point for GNU `screen`: `scrmgr start <name>`, `resume <name>`, `kill <name>`, `list`, `wipe`. Names have to match in full, so `kill web` never takes `webserver` down. | `screen` |
 | `moveav.sh` | `moveav` | Sorts files into `images/`, `videos/`, and `audio/` subfolders by extension. `moveav [-R] [dir]`, `-R` sorts each subdirectory on its own. A name that's already taken gets a `_1`, `_2`, ... suffix instead of being overwritten. TypeScript files (`.ts`, `.mts`) stay where they are. | `file` (optional, without it TypeScript counts as video) |
@@ -220,7 +220,29 @@ pack ~/Projects/docs
 unpack docs.tar.zpaq
 ```
 
-`pack` shows an estimated size and time for both kinds of compression before you pick:
+`pack` alone opens a screen with every setting on it. Type a number to change one, and press Enter to start. Nothing gets packed before that.
+
+```
+ What to pack
+   1  Files, folders    /home/you/Projects/docs (212 files, 1.3 GiB)
+ How to pack it
+   2  Compression       smallest (zpaq), about 310.2 MiB, about 20 min
+   3  Threads           every core there's RAM for (8)
+   4  Encrypt           no
+   5  Split             no
+ Checksums
+   6  Of the files      yes, inside the archive
+   7  Of the archive    yes, in a .sha256 file next to it
+ Where things go
+   8  Archive           next to the original
+   9  Original          ask once the archive is checked
+ Other
+  10  Tool output       hidden, unless something fails
+```
+
+1 takes as many files and folders as you like. Tab completes names, and you can drop files onto the terminal. Options fill the screen in, so `pack -f -o /mnt/usb` opens it with those two set.
+
+With a file or folder, like `pack ~/Projects/docs`, it skips the screen and only asks about what you didn't set with an option. Both ways show an estimated size and time for the two kinds of compression:
 
 - **Smallest** is `zpaq -m5`. On a mixed 212 MB test set it came out 17% smaller than `xz -9e`. It's slow, and just as slow to unpack, so a big folder can take hours.
 - **Fast** runs `xz -9e` and `bzip3` at the same time and keeps the smaller one. bzip3 tends to win on text, xz on programs.

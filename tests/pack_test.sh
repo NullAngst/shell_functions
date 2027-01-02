@@ -65,6 +65,9 @@ fresh() { mkdir -- "$work/$1"; cd -- "$work/$1"; }
 # names: what's in this folder, hidden files too
 names() { find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort | tr '\n' ' '; }
 
+# Answers typed ahead. term ANSWERS COMMAND
+term() { printf '%b' "$1" | script -qec "$2" /dev/null 2>&1 | tr -d '\r' || true; }
+
 # snap PATH: everything about a folder or file that has to survive
 snap() {
     find "$1" -exec stat -c '%a %h %F %Y %n' -- {} + | LC_ALL=C sort
@@ -381,8 +384,6 @@ EOF
 fi
 
 if needs "questions" script xz bzip3 zpaq gpg; then
-    # Answers typed ahead. term ANSWERS COMMAND
-    term() { printf '%b' "$1" | script -qec "$2" /dev/null 2>&1 | tr -d '\r' || true; }
     fresh ask
     mkdir docs; printf x >docs/f
     out="$(term '2\ny\nn\nn\n' "bash '$pack' docs")"
@@ -423,6 +424,122 @@ if needs "questions" script xz bzip3 zpaq gpg; then
     passes "an archive with .gpg files in it unpacks" bash "$unpack" outer.tgz
     same "and they're left alone" "$(find outer -type f | LC_ALL=C sort | tr '\n' ' ')" "outer/box/docs.tar.xz.gpg outer/box/old.tar.gz.gpg outer/box/vault.gpg "
     fails "a vault on its own is refused" bash "$unpack" box/vault.gpg
+fi
+
+# The screen that comes up with nothing to pack given
+if needs "settings screen" script xz bzip3 zpaq gpg; then
+    # Runs COMMAND in a terminal and gives each answer once it's asked for
+    # one: after the last answer there's new output, it has stopped coming,
+    # and it doesn't end in a line break. An answer that starts with ! is a
+    # command to run in between. Typing ahead, like term does, goes wrong
+    # here, since half the questions change the terminal's mode.
+    # answers COMMAND ANSWER...
+    answers() {
+        local cmd="$1" log="$work/screen.log" a seen=0 now last calm
+        shift
+        : >"$log"
+        for a in "$@"; do
+            last=-1; calm=0
+            for _ in $(seq 1 600); do
+                now="$(wc -c <"$log")"
+                if [ "$now" -gt "$seen" ] && [ "$now" -eq "$last" ] && [ -n "$(tail -c 1 "$log")" ]; then
+                    calm=$((calm + 1)); [ "$calm" -lt 3 ] || break
+                else calm=0; fi
+                last=$now
+                sleep 0.1
+            done
+            case $a in
+                "!"*) bash -c "${a#!}" ;;
+                "^D") seen=$now; printf '\004' ;;
+                *) seen=$now; printf '%b\n' "$a" ;;
+            esac
+        done | timeout 120 script -qefc "$cmd; printf 'rc=%d' \$?" "$log" >/dev/null 2>&1 || true
+        out="$(tr -d '\r' <"$log")"
+    }
+    # screen N: the Nth time it was drawn
+    screen() { awk -v n="$1" -v RS='\033\\[H\033\\[2J' 'NR == n + 1' <<<"$out"; }
+    # Ctrl+A and Ctrl+K, to clear what a question already has filled in
+    clear='\x01\x0b'
+    export TERM=xterm NO_COLOR=1
+    fresh screen
+    mkdir docs 'my notes'; printf x >docs/f; printf y >'my notes/g'; printf z >docs/h
+    everything="$(snap docs)$(snap 'my notes')"
+
+    rc=0; out="$(bash "$pack" </dev/null 2>&1)" || rc=$?
+    same "without a terminal it exits 2" "$rc" 2
+    says "and shows the help" "$out" 'Usage: pack*'
+    answers "bash '$pack'" q
+    says "pack alone opens the screen" "$(screen 1)" '* 1  Files, folders*(not set)*10  Tool output*Enter start*'
+    says "smallest is filled in, and asking about the original" "$(screen 1)" '*smallest (zpaq)*ask once*'
+    says "q leaves it with 0" "$out" '*rc=0*'
+    answers "bash '$pack'" ^D
+    says "so does Ctrl+D" "$out" '*rc=0*'
+    answers "bash '$pack'" '' 11 abc 99999999999999999999 q
+    says "Enter with nothing to pack doesn't start" "$(screen 2)" "*Can't start yet:*nothing to pack*"
+    says "a number that isn't there is refused" "$(screen 3)" "*Unknown choice '11'*"
+    says "and so is a word" "$(screen 4)" "*Unknown choice 'abc'*"
+    says "and a number that's far too long" "$(screen 5)" "*Unknown choice '9999*"
+
+    answers "bash '$pack'" 1 nope docs ./docs/ '"my notes"' '' q
+    says "a path that isn't there is refused" "$out" "*'nope' doesn't exist*"
+    says "the same one twice too" "$out" '*is given twice*'
+    says "both are listed, with their sizes" "$(screen 2)" '*2 of them, 3 B*/docs (2 files, 2 B)*/my notes (1 file, 1 B)*'
+    says "with an estimate" "$(screen 2)" '*smallest (zpaq), about *'
+    printf x >"$HOME/it's home.txt"
+    # shellcheck disable=SC2088  # pack is the one to expand the tilde
+    answers "bash '$pack'" 1 'my\\ notes/' "'$work/screen/docs'" 1 "~/it's home.txt" '' \
+        1 2 "'$HOME/it'\\\\''s home.txt'" '' q
+    says "backslashes, quotes and ~ work, and a number takes one off" \
+        "$(screen 2)" "*$work/screen/docs (2 files, 2 B)*$HOME/it's home.txt (1 B)*"
+    says "the quotes around an apostrophe too" "$(screen 3)" "*2 of them*$HOME/it's home.txt (1 B)*"
+
+    answers "bash '$pack'" 2 2 3 0 "${clear}007" 4 5 '12 parsecs' "${clear}700MB" 6 7 8 out y 9 2 10 n q
+    says "2 sets the compression" "$(screen 2)" '*fast (xz or bzip3)*'
+    says "3 refuses 0 threads and takes 7" "$(screen 3)" '*Threads * 7*'
+    says "4 turns encryption on, with a warning" "$(screen 4)" '*Encrypt *yes, asks for a password*lost password*'
+    says "5 refuses a size it can't read and takes 700MB" "$(screen 5)" '*into parts of 700.0 MiB*'
+    says "6 turns the checksums of the files off" "$(screen 6)" '*Of the files      no*'
+    says "7 turns the archive's off" "$(screen 7)" '*Of the archive    no*'
+    says "8 creates the folder" "$(screen 8)" "*Archive           $work/screen/out*"
+    says "9 sets what happens to the original" "$(screen 9)" '*Original          delete it once*'
+    says "10 shows the tools' output" "$(screen 10)" '*Tool output       shown*'
+    says "n turns the dry run on" "$(screen 11)" '*dry run: ON*'
+    says "and the rest is still set" "$(screen 11)" '*fast*Threads * 7*yes, asks*700.0 MiB*files      no*archive    no*/out*delete it once*shown*'
+    passes "the folder is there" rmdir out
+    answers "bash '$pack' -f -t 3 -e -s 1G -o '$HOME' -I -A -D -n" 2 q 3 "$clear" 4 5 "$clear" 8 "$clear" 9 1 q
+    says "options fill the screen in" "$(screen 1)" "*fast*Threads * 3*yes, asks*1.0 GiB*files      no*archive    no*$HOME*delete it once*ON*"
+    says "q leaves the compression as it was" "$(screen 2)" '*fast*'
+    says "and the rest goes back with an empty answer" "$(screen 7)" "*every core*Encrypt           no*Split             no*next to the original*ask once*"
+    answers "bash '$pack'" 1 docs '' 8 docs/new q
+    says "the archive can't go inside what's packed" "$(screen 3)" "*next to the original*can't go inside it*"
+    same "none of that changed anything" "$(snap docs)$(snap 'my notes')" "$everything"
+
+    answers "bash '$pack'" 1 docs '' n ''
+    says "a dry run shows the estimates and stops" "$out" '*Dry run, nothing was packed.*rc=0*'
+    same "and packs nothing" "$(names)" "docs my notes "
+    answers "bash '$pack'" 1 docs 'my notes' '' 2 2 '' ''
+    says "Enter packs them all and asks about the originals" "$out" '*Delete all 2 originals*rc=0*'
+    passes "Enter there keeps them" test -d docs -a -d 'my notes'
+    passes "with the checksum that's on by default" bash -c 'sha256sum -c docs.tar.*.sha256 && sha256sum -c "my notes".tar.*.sha256'
+    rm -- *.tar.*
+    answers "bash '$pack' -f -D" 1 docs '' '' '' q
+    says "deleting without asking has to be confirmed first" "$out" "*can't be undone*"
+    same "and Enter there goes back" "$(names)" "docs my notes "
+    answers "bash '$pack' -f -D" 1 docs '' 4 '' y secret secret
+    passes "yes packs it, encrypted, and deletes it" bash -c 'test ! -e docs && ls docs.tar.*.gpg'
+
+    # Things that change while the screen is open
+    fresh later
+    mkdir docs; printf x >docs/f
+    answers "bash '$pack' -f" 1 docs '' '!printf more >docs/late' '' n
+    # shellcheck disable=SC2016  # expands in the bash it starts
+    passes "a file added while the screen was open is packed too" bash -c 'for f in docs.tar.*3 docs.tar.xz; do case $f in *.xz) xz -dc "$f" ;; *) bzip3 -d -c "$f" ;; esac; done 2>/dev/null | tar -t | grep docs/late'
+    rm -- docs.tar.*
+    answers "bash '$pack' -f" 1 docs '' '!mv docs gone' '' q
+    says "one that's gone by then is taken off, and nothing starts" "$(screen 3)" \
+        "*(not set)*Can't start yet:*'$work/later/docs' doesn't exist, so it's off the list*"
+    same "no temp files are left" "$(names)$(ls -A "$TMPDIR")" "gone "
+    unset NO_COLOR
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$failed"

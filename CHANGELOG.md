@@ -2,6 +2,16 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
+## 2027.01.01 - Settings screen for pack
+
+* Added a settings screen to pack, like the one in media_transcode. `pack` with nothing after it opens it, and typing a number changes that setting: what to pack, compression, threads, encryption, splitting, both checksums, where the archive goes, what happens to the original, and the tools' output. It used to print the help and stop. Without a terminal it still does, so nothing changes for scripts.
+* Added the estimated size and time to that screen, for the compression that's picked.
+* Added options as a way to fill the screen in, so `pack -f -o /mnt/usb` opens it with those set.
+* Added a second look at everything when you press Enter, since the screen can stay open for hours. Something that's gone by then is taken off the list, and nothing starts until you press Enter again.
+* Added 44 checks to `tests/pack_test.sh` for it.
+
+Why: Setting more than one thing meant knowing the flags, and there was no way to see all the answers together before it started.
+
 ## 2027.01.01 - New command, pack
 
 * BREAKING: unpack no longer puts a folder inside a folder of the same name. An archive that only holds `docs/` used to come out as `docs/docs/`, and now it's `docs/`. The same goes for a single file. If you have a script that looks in the inner folder, take one level off its path.
