@@ -111,6 +111,9 @@ main_clip jsecond eng jpn fre 0 default 0
 main_clip jnoflag jpn eng fre 0 0 0
 main_clip jall    jpn eng fre default default default
 main_clip efirst  eng jpn fre default 0 0
+main_clip juntag  jpn und fre default 0 0
+main_clip jmixed  jpn und eng default 0 0
+main_clip jnone   jpn fre spa default 0 0
 # Eleven minutes at a tiny bitrate: re-encoded at quality 0 it can only grow
 ffmpeg -v error -f lavfi -i "testsrc=s=160x90:d=660:r=10" -c:v libx264 -crf 51 -preset veryfast -y "$media/grow.mkv"
 # Long enough at 1080p that a slow encode is still running when it's killed
@@ -222,6 +225,22 @@ for script in "$base" "$podv"; do
     passes "$name: the plan line says so" grep -q 'Audio : 2 copied, 1 left out (fre), default track kept (jpn)' "$work/main.log"
     same "$name: subtitles that were off stay off" "$(flags "$d/jfirst_shrunk.mkv" s)" "eng:0,eng:0"
     same "$name: a subtitle marked default stays marked" "$(flags "$work/$name.lang/langs_shrunk.mkv" s | cut -d, -f1)" "eng:1"
+    # --keep-default-audio no: listed languages and untagged tracks, nothing else
+    d=$(fresh "$name.nomain" jfirst.mkv jnoflag.mkv jall.mkv efirst.mkv juntag.mkv jmixed.mkv jnone.mkv)
+    "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 --keep-default-audio no -y > "$work/nomain.log" 2>&1 || true
+    same "$name: no leaves out a Japanese default, English takes over" "$(flags "$d/jfirst_shrunk.mkv" a)" "eng:1"
+    same "$name: no does the same with no default marked" "$(flags "$d/jnoflag_shrunk.mkv" a)" "eng:1"
+    same "$name: no does the same with all marked" "$(flags "$d/jall_shrunk.mkv" a)" "eng:1"
+    same "$name: no keeps an English default" "$(flags "$d/efirst_shrunk.mkv" a)" "eng:1"
+    same "$name: no keeps just the untagged track when none is listed" \
+        "$(ffprobe -v error -select_streams a -show_entries stream_disposition=default -of csv=p=0 "$d/juntag_shrunk.mkv")" "1"
+    same "$name: no gives the default to a listed language before an untagged track" \
+        "$(ffprobe -v error -select_streams a -show_entries stream_disposition=default -of csv=p=0 "$d/jmixed_shrunk.mkv" | tr '\n' ' ')" "0 1 "
+    same "$name: no keeps all audio rather than none" "$(flags "$d/jnone_shrunk.mkv" a)" "jpn:1,fre:0,spa:0"
+    passes "$name: the plan line says which track took over" \
+        grep -q 'Audio : 1 copied, 2 left out (jpn,fre), default is now eng (was jpn)' "$work/nomain.log"
+    fails "$name: --keep-default-audio takes only yes or no" "${run[@]}" -i "$d" --encoder cpu --keep-default-audio maybe -n -y
+
     d=$(fresh "$name.mainenc" jsecond.mkv)
     "${run[@]}" -i "$d" "${common[@]}" --give-up-at 0 --lossless-audio aac -y >/dev/null 2>&1 || true
     same "$name: the default survives an audio re-encode" "$(flags "$d/jsecond_shrunk.mkv" a)" "eng:0,jpn:1"
@@ -292,6 +311,8 @@ passes "show marks it as changed" sh -c "bash '$base' --show-profile t | grep -q
 passes "edit it with a size in MB" bash "$base" --edit-profile t --larger-than "700 mib"
 passes "the size is saved as MB" grep -qx 'LARGER_THAN="700MB"' "$HOME/.config/media_transcode/t.conf"
 passes "a run reads it back" sh -c "bash '$base' -p t -n -y | grep -q 'larger than 700 MiB'"
+passes "turn off keeping the default track" bash "$base" --edit-profile t --keep-default-audio off
+passes "it's saved as no" grep -qx 'KEEP_DEFAULT_AUDIO="no"' "$HOME/.config/media_transcode/t.conf"
 passes "edit it with a size in GB" bash "$base" --edit-profile t --larger-than 20GB
 passes "the size is saved as a plain number" grep -qx 'LARGER_THAN="20"' "$HOME/.config/media_transcode/t.conf"
 passes "list shows it" sh -c "bash '$base' --list-profiles | grep -q '^  t '"
