@@ -19,7 +19,7 @@ set -euo pipefail
 # An exported CDPATH can send cd to a different folder of the same name
 unset CDPATH
 
-readonly VERSION="17"
+readonly VERSION="18"
 readonly PROG=${0##*/}
 
 if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
@@ -33,7 +33,7 @@ fi
 # ===========================================================================
 SETTING_KEYS=(
     INPUT_DIR LARGER_THAN SKIP_CODECS EXTENSIONS ORDER
-    ENCODER QUALITY MAX_HEIGHT BIT_DEPTH LOSSLESS_AUDIO AUDIO_LANGUAGES KEEP_DEFAULT_AUDIO SUBTITLE_LANGUAGES GIVE_UP_AT
+    ENCODER QUALITY MAX_HEIGHT BIT_DEPTH LOSSLESS_AUDIO AUDIO_LANGUAGES KEEP_DEFAULT_AUDIO SUBTITLE_LANGUAGES GIVE_UP_AT USE_IF_CLEANED
     HDR TONEMAP_BACKEND TONEMAP_CURVE
     ORIGINALS ARCHIVE_DIR OUTPUT_DIR OUTPUT_SUFFIX TEMP_DIR IN_PROGRESS_DIR
     X265_PRESET X265_PARAMS NVENC_PRESET VAAPI_DEVICE GPU_DECODE NICE
@@ -52,6 +52,7 @@ AUDIO_LANGUAGES="eng"
 KEEP_DEFAULT_AUDIO="yes"
 SUBTITLE_LANGUAGES="eng"
 GIVE_UP_AT="90"
+USE_IF_CLEANED="no"
 HDR="tonemap"
 TONEMAP_BACKEND="auto"
 TONEMAP_CURVE="auto"
@@ -360,6 +361,10 @@ How to encode
                               reaches PCT% of the original's size, or once it's on track to:
                               the size is projected at 10% and 25% of the way through.
                               0 = never. Default $GIVE_UP_AT
+      --use-if-cleaned yes|no yes: when the language options leave out at least one audio or
+                              subtitle track, use the new file at any size below the
+                              original's, past --give-up-at too. Files with nothing to
+                              leave out still go by --give-up-at. Default $USE_IF_CLEANED
 
 HDR sources (HDR10, HDR10+, HLG, Dolby Vision, BT.2020)
       --hdr WHAT              tonemap: convert them to SDR BT.709
@@ -440,7 +445,9 @@ Files it creates
   <input dir>/$STATE_DIR_NAME/locks/
       Per-file locks, so several runs can share a folder
   <input dir>/$STATE_DIR_NAME/no-gain.list
-      Files that hit --give-up-at. Delete a line to try that file again.
+      Files that hit --give-up-at. Delete a file's lines to try it again.
+      --use-if-cleaned retries the ones it applies to by itself, once. 100%
+      after a name means the new file wasn't smaller than the original.
   $LOG_DIR/
       Run log, and ffmpeg logs of failed files
 EOF
@@ -798,6 +805,8 @@ normalize_settings() {
     KEEP_DEFAULT_AUDIO=${KEEP_DEFAULT_AUDIO,,}
     case $KEEP_DEFAULT_AUDIO in y|on|true|1) KEEP_DEFAULT_AUDIO=yes ;; n|off|false|0) KEEP_DEFAULT_AUDIO=no ;; esac
     GIVE_UP_AT=${GIVE_UP_AT%\%}
+    USE_IF_CLEANED=${USE_IF_CLEANED,,}
+    case $USE_IF_CLEANED in y|on|true|1) USE_IF_CLEANED=yes ;; n|off|false|0) USE_IF_CLEANED=no ;; esac
     for d in INPUT_DIR ARCHIVE_DIR OUTPUT_DIR TEMP_DIR IN_PROGRESS_DIR; do canon_dir_var "$d"; done
     # An output dir equal to the input dir is the same as "next to the original"
     if [ -n "$OUTPUT_DIR" ] && [ "$OUTPUT_DIR" = "$INPUT_DIR" ]; then OUTPUT_DIR=""; fi
@@ -843,6 +852,7 @@ validate_settings() {
         *) verr "Lossless audio (--lossless-audio): keep, eac3, aac or opus." ;;
     esac
     is_int_range "$GIVE_UP_AT" 0 100 || verr "Give up at (--give-up-at): a percentage from 0 to 100."
+    case $USE_IF_CLEANED in yes|no) ;; *) verr "Give up at (--use-if-cleaned): yes or no." ;; esac
     [[ $AUDIO_LANGUAGES =~ ^[a-z,-]*$ ]] || verr "Languages (--audio-languages): language codes separated by commas, like eng or eng,fre."
     case $KEEP_DEFAULT_AUDIO in yes|no) ;; *) verr "Languages (--keep-default-audio): yes or no." ;; esac
     [[ $SUBTITLE_LANGUAGES =~ ^[a-z,-]*$ ]] || verr "Languages (--subtitle-languages): language codes separated by commas, like eng."
@@ -1005,6 +1015,7 @@ desc_audio() {
 desc_give_up() {
     if is_int_range "$GIVE_UP_AT" 1 100; then
         printf '%s%%, keep the original if the new file gets, or is on track to get, that big' "$GIVE_UP_AT"
+        [ "$USE_IF_CLEANED" = no ] || printf ' (100%% if tracks are left out)'
     else
         printf 'never, always finish the encode'
     fi
@@ -1179,7 +1190,12 @@ edit_item() {
         9)  printf '%s\n' "    Lossless tracks are TrueHD, DTS-HD MA, FLAC, ALAC and PCM. Lossy tracks are always copied."
             printf '%s\n' "    keep: copy them too   eac3: widest device support (max 5.1)   aac: plays anywhere   opus: smallest"
             prompt_choice "Lossless audio" "$LOSSLESS_AUDIO" keep eac3 aac opus && LOSSLESS_AUDIO=$REPLY_VAL ;;
-        11) prompt_int "Give up and keep the original when the new file reaches this % of its size (0 = never)" "$GIVE_UP_AT" 0 100 && GIVE_UP_AT=$REPLY_VAL ;;
+        11) prompt_int "Give up and keep the original when the new file reaches this % of its size (0 = never)" "$GIVE_UP_AT" 0 100 && GIVE_UP_AT=$REPLY_VAL
+            if is_int_range "$GIVE_UP_AT" 1 99; then
+                printf '%s\n' "    yes: a file that loses audio or subtitle tracks to item 10 is used at any size below the original"
+                printf '%s\n' "    no: it has to stay under $GIVE_UP_AT% like every other file"
+                prompt_choice "Use it anyway if tracks were left out" "$USE_IF_CLEANED" yes no && USE_IF_CLEANED=$REPLY_VAL
+            fi ;;
         12) edit_hdr ;;
         13) prompt_dir "Output dir, subfolders mirrored (empty = next to the original)" "$OUTPUT_DIR" 1 && OUTPUT_DIR=$REPLY_VAL
             while prompt_text "Output suffix, added to new file names (may be empty)" "$OUTPUT_SUFFIX"; do
@@ -1820,7 +1836,8 @@ lang_wanted() {
 # Builds MAP_ARGS for all non-video streams and plan summaries. The video
 # map comes from the encode loop, since a converted file maps a filter
 # output instead of the input stream. Output stream 0 is always the video.
-MAP_ARGS=(); PLAN_AUDIO=""; PLAN_SUBS=""
+# LEFT_OUT counts the audio and subtitle tracks the language lists leave out.
+MAP_ARGS=(); PLAN_AUDIO=""; PLAN_SUBS=""; LEFT_OUT=0
 build_stream_args() {
     local i=0 oi=1 idx type codec ch br a_copy=0 a_enc=0 s_copy=0 s_conv=0 att=0
     local enc_from=() dropped=() lang a_left=() s_left=() a_list=$AUDIO_LANGUAGES a_all=0 a_kept=0 flag
@@ -1922,6 +1939,11 @@ build_stream_args() {
         esac
         i=$(( i + 1 ))
     done
+
+    # Subtitles dropped because MKV can't hold them don't count, and neither
+    # does a_left when it only says that all audio was kept
+    LEFT_OUT=${#s_left[@]}
+    [ -z "$a_list" ] || LEFT_OUT=$(( LEFT_OUT + ${#a_left[@]} ))
 
     local parts=()
     [ "$a_copy" -ne 0 ] && parts+=("$a_copy copied")
@@ -2269,6 +2291,25 @@ mark() {
     log "$cat: $CUR_REL: $*"
 }
 
+# The no-gain list has a line per file: its size, a tab and its path. A file
+# whose new version reached the size of the original gets a tab and 100% after
+# that. Without it, --use-if-cleaned can still get a smaller file out of it.
+# Arguments: size, path, and the give-up percentage it was held to.
+add_nogain() {
+    local line=$1$'\t'$2
+    [ "$3" -lt 100 ] || line+=$'\t'"100%"
+    printf '%s\n' "$line" >> "$NOGAIN_LIST"
+}
+
+# Prints "full" for a file with 100% in the list, "listed" for one without,
+# and nothing for one that isn't in it
+nogain_state() {
+    [ -f "$NOGAIN_LIST" ] || return 0
+    if grep -qxF -- "$1"$'\t'"$2"$'\t'"100%" "$NOGAIN_LIST"; then printf 'full'
+    elif grep -qxF -- "$1"$'\t'"$2" "$NOGAIN_LIST"; then printf 'listed'; fi
+    return 0
+}
+
 # ===========================================================================
 # Per-file processing
 # ===========================================================================
@@ -2296,7 +2337,10 @@ process_one() {
     [ -f "$src" ] || { mark skip "no longer exists (moved by another instance?)"; return; }
     size=$(file_size "$src" || printf '%s' "$size")
 
-    if [ -f "$NOGAIN_LIST" ] && grep -qxF -- "$size"$'\t'"$rel" "$NOGAIN_LIST"; then
+    # With --use-if-cleaned it takes a look at the tracks first
+    local nogain
+    nogain=$(nogain_state "$size" "$rel")
+    if [ "$nogain" = full ] || { [ -n "$nogain" ] && [ "$USE_IF_CLEANED" = no ]; }; then
         mark skip "did not shrink enough on an earlier run (see $NOGAIN_LIST)"; return
     fi
 
@@ -2329,6 +2373,16 @@ process_one() {
     build_stream_args
     build_color_args
 
+    # --- Size it has to stay under ---
+    # cleaned is 1 when --use-if-cleaned raises that to the original's size
+    local give_up=$(( 10#$GIVE_UP_AT )) cleaned=0 cap="${GIVE_UP_AT}% of the source size"
+    if [ "$USE_IF_CLEANED" = yes ] && [ "$LEFT_OUT" -gt 0 ] && [ "$give_up" -gt 0 ]; then
+        cleaned=1; give_up=100; cap="the source size"
+    fi
+    if [ -n "$nogain" ] && [ "$cleaned" -eq 0 ]; then
+        mark skip "did not shrink enough on an earlier run (see $NOGAIN_LIST)"; return
+    fi
+
     # --- Paths ---
     local src_dir=${src%/*} name=${src##*/} key
     local stem=${name%.*} rel_dir=""
@@ -2356,6 +2410,10 @@ process_one() {
     [ "$HDR_CONVERT" -ne 0 ] && printf '  HDR   : %s, %s\n' "$PR_HDR" "$(tonemap_desc)"
     printf '  Audio : %s\n' "$PLAN_AUDIO"
     printf '  Subs  : %s\n' "$PLAN_SUBS"
+    if [ "$cleaned" -ne 0 ]; then
+        printf '  Size  : used if smaller than the original, since %d track(s) are left out\n' "$LEFT_OUT"
+        [ -z "$nogain" ] || printf '  Retry : did not shrink enough on an earlier run, before this applied\n'
+    fi
 
     # The RPU of a Dolby Vision file with no usable base layer is read from
     # the bitstream; CPU decode is the path where that is certain to work
@@ -2380,7 +2438,7 @@ process_one() {
 
     # --- Space checks ---
     local limit=0 need have
-    [ "$(( 10#$GIVE_UP_AT ))" -gt 0 ] && limit=$(( size * 10#$GIVE_UP_AT / 100 ))
+    [ "$give_up" -gt 0 ] && limit=$(( size * give_up / 100 ))
     need=$(( (limit > 0 ? limit : size) + 536870912 ))
     mkdir -p -- "$final_dir" || { mark fail "could not create $final_dir"; return; }
     have=$(free_bytes "${encode_path%/*}")
@@ -2484,9 +2542,9 @@ process_one() {
         EARLY_STOP=0
         rm -f -- "${CUR_PARTS[@]}"; CUR_PARTS=()
         return_claim
-        printf '%s\t%s\n' "$size" "$rel" >> "$NOGAIN_LIST"
+        add_nogain "$size" "$rel" "$give_up"
         rm -f -- "$ff_log"
-        mark nogain "on track to pass ${GIVE_UP_AT}% of the source size, stopped early after $(fmt_hms "$elapsed"), original kept (will be skipped next time)"
+        mark nogain "on track to pass $cap, stopped early after $(fmt_hms "$elapsed"), original kept (will be skipped next time)"
         return
     fi
 
@@ -2503,9 +2561,9 @@ process_one() {
     if [ "$limit" -gt 0 ] && [ "$out_size" -ge "$limit" ]; then
         rm -f -- "${CUR_PARTS[@]}"; CUR_PARTS=()
         return_claim
-        printf '%s\t%s\n' "$size" "$rel" >> "$NOGAIN_LIST"
+        add_nogain "$size" "$rel" "$give_up"
         rm -f -- "$ff_log"
-        mark nogain "output hit ${GIVE_UP_AT}% of the source size, encode stopped, original kept (will be skipped next time)"
+        mark nogain "output hit $cap, encode stopped, original kept (will be skipped next time)"
         return
     fi
     if ! verify_output "$encode_path" "$PR_DUR_US"; then
@@ -2565,7 +2623,11 @@ process_one() {
     BYTES_IN=$(( BYTES_IN + size )); BYTES_OUT=$(( BYTES_OUT + out_size ))
     local pct=$(( size > 0 ? out_size * 100 / size : 0 ))
     [ "$HDR_CONVERT" -ne 0 ] && CNT_TM=$(( CNT_TM + 1 ))
-    mark "done" "$(fmt_size "$size") -> $(fmt_size "$out_size") (${pct}%) in $(fmt_hms "$elapsed"); $ORIG_MSG"
+    local why=""
+    if [ "$cleaned" -ne 0 ] && [ "$out_size" -ge "$(( size * 10#$GIVE_UP_AT / 100 ))" ]; then
+        why="over ${GIVE_UP_AT}%, used since $LEFT_OUT track(s) were left out; "
+    fi
+    mark "done" "$(fmt_size "$size") -> $(fmt_size "$out_size") (${pct}%) in $(fmt_hms "$elapsed"); $why$ORIG_MSG"
 }
 
 # ===========================================================================
