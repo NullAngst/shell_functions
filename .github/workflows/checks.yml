@@ -19,7 +19,7 @@ jobs:
       - name: Install the tools the checks use
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck bubblewrap squashfs-tools dbus xdg-dbus-proxy ffmpeg zsh rsync screen file gnupg
+          sudo apt-get install -y shellcheck bubblewrap squashfs-tools dbus xdg-dbus-proxy ffmpeg zsh rsync screen file gnupg zpaq bzip3 xz-utils
 
       # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor,
       # which stops bwrap. Fine to lift on a throwaway runner.
@@ -36,6 +36,9 @@ jobs:
 
       - name: File and small tool tests
         run: ST_REQUIRE=1 bash tests/small_tools_test.sh
+
+      - name: pack and unpack tests
+        run: PK_REQUIRE=1 bash tests/pack_test.sh
 
       - name: pw_manager, ripcd and use_my_zsh tests
         run: bash tests/functions_test.sh
