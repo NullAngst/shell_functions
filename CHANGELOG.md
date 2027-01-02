@@ -2,6 +2,16 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
+## 2027.01.01 - media_transcode toggle for the default audio track
+
+* Added `--keep-default-audio yes|no` to media_transcode and media_transcode_podman, also as a question under "Languages" in the settings screen and as `KEEP_DEFAULT_AUDIO` in profiles. `yes` is the default and works as before. `no` keeps only tracks in the listed languages or with no language tag.
+* Added a new default for files whose default track is left out: the first kept track marked default, then the first in a listed language, then the first untagged one. The plan line says so, like `default is now eng (was jpn)`.
+* Added 20 checks to `tests/media_transcode_test.sh` for it.
+* Changed "Languages" in the settings screen to show the choice, like `audio eng + default track` or `audio eng only`.
+* Changed both scripts to version 17.
+
+Why: Some libraries should only have the listed languages, without the original audio of foreign films.
+
 ## 2027.01.01 - media_transcode keeps the default audio track
 
 * Changed media_transcode and media_transcode_podman to keep the default audio track in any language, and to keep it as the default. That's the first track marked default, or the first audio track if none is. The plan line says so, like `Audio : 2 copied, 1 left out (fre), default track kept (jpn)`.
