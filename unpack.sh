@@ -301,7 +301,7 @@ _unpack_check_inner() {
     while IFS= read -r -d '' list; do
         name="${list##*/}"
         name="${name%.sha256}"
-        [ -n "$name" ] && [ ! -L "$dest/$name" ] || continue
+        if [ -z "$name" ] || [ -L "$dest/$name" ]; then continue; fi
         [ -d "$dest/$name" ] || [ -f "$dest/$name" ] || continue
         # Only a list like pack's: a hash and a path in NAME on every line
         foreign=0

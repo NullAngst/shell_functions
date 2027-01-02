@@ -448,11 +448,12 @@ estimate() {
     mib=$(LC_ALL=C awk "BEGIN { printf \"%.6f\", ${T_BYTES[i]} / $MIB }")
     best=$size
     if [ "$HAVE_XZ" -eq 1 ]; then
-        t_xz=$(timed sh -c 'xz -9e -c <"$1" >"$1.xz"' sh "$s")
+        rm -f -- "$s.xz"
+        t_xz=$(timed xz -9e -k -- "$s")
         n=$(file_size "$s.xz"); [ "$n" -ge "$best" ] || best=$n
     fi
     if [ "$HAVE_BZIP3" -eq 1 ]; then
-        t_bz=$(timed sh -c 'bzip3 -e -b 8 -c <"$1" >"$1.bz3"' sh "$s")
+        t_bz=$(timed bzip3 -e -f -b 8 "$s" "$s.bz3")
         n=$(file_size "$s.bz3"); [ "$n" -ge "$best" ] || best=$n
     fi
     ratio=$(calc "$best / $size")
