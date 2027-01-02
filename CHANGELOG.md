@@ -2,6 +2,17 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
+## 2027.01.01 - media_transcode stops rejecting good files on ffmpeg 7 and 8
+
+* Fixed media_transcode and media_transcode_podman rejecting files that were shrinking fine. ffmpeg 7.0 and 8.0 report the time of the track that's furthest behind, so with subtitle tracks that only have a few lines, the size projected at 10% and 25% came out several times too big. When the time stands still, the scripts now work out the position from the frame count. Nothing changes on ffmpeg 6.1 and 9.0, which don't do this.
+* Fixed the progress line sitting still on those files, along with its speed and time left.
+* Changed the early stop for those files to need a projection a quarter past the limit, since the frame rate a file claims can be off by that much. The size cap on ffmpeg is the same as before.
+* Added 22 checks to `tests/media_transcode_test.sh` for it.
+* Added what the scripts read from ffmpeg's progress output to `maintenance.md`.
+* Changed both scripts to version 19.
+
+Why: A file that shrinks to 57% of its size was stopped at 10% as too big and put on the no-gain list, which later runs skip. If you ran either script on ffmpeg 7 or 8, delete `.media_transcode/no-gain.list` in the folder you scanned to have those files tried again.
+
 ## 2027.01.01 - media_transcode uses smaller files that lost extra tracks
 
 * Added `--use-if-cleaned yes|no` to media_transcode and media_transcode_podman, also as a question under "Give up at" in the settings screen and as `USE_IF_CLEANED` in profiles. With `yes`, a file that loses at least one audio or subtitle track to the language options is used at any size below the original's, even past `--give-up-at`. A new file that isn't smaller is never used, and files with nothing to leave out still go by `--give-up-at`. `no` is the default and works as before.
