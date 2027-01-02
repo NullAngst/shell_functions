@@ -41,7 +41,7 @@ grep   : Colorized, case-insensitive, line numbers, ignores binary files
 ========================================
 vmv          : Verbose move via rsync, removes emptied source dirs (vmv <src>... <dest>)
 vcp          : Verbose copy via rsync, skips files that already exist (vcp <src>... <dest>)
-pack         : Pack a file or folder as small as it gets, check it, then offer to delete the original (pack [-m|-f] [-e] [-s SIZE] <target>..., pack -h)
+pack         : Pack a file or folder as small as it gets, check it, then offer to delete the original (pack for a settings screen, or pack [-m|-f] [-e] [-s SIZE] <target>..., pack -h)
 unpack       : Extract archives into their own folders, nested and split sets too, checks pack's checksums (unpack [-k] [-n] [-v] [-r] [-d N] <target>...)
 moveav       : Sort media into images/, videos/, audio/ (moveav [-R] [dir])
 cleandir     : Remove empty folders (cleandir [-r] [dir])

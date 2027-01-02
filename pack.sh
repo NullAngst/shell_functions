@@ -5,6 +5,7 @@
 # unpack opens everything this makes.
 #
 # Usage: pack [options] <file|directory> [more...]    (pack -h for the options)
+#        pack [options]                     opens a screen with all the settings
 #
 # Smallest is zpaq -m5. Fast runs xz and bzip3 and keeps the smaller one.
 # Everything goes through tar first, since zpaq drops symlinks and owners
@@ -49,6 +50,7 @@ outer=""      # checksum of the archive: 1 | 0
 del=""        # delete the original: 1 | 0
 encrypt=0
 split_bytes=0
+split_text=""  # the size as it was typed
 outdir=""
 threads=0
 assume_yes=0
@@ -62,15 +64,25 @@ PLACED=()     # finished files already moved into place, while that's going on
 JOBS=()       # process groups still running
 PASSWORD=""
 
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RED=$'\e[31m'; C_YEL=$'\e[33m'; C_CYN=$'\e[36m'; C_BLD=$'\e[1m'; C_RST=$'\e[0m'
+else
+    C_RED=""; C_YEL=""; C_CYN=""; C_BLD=""; C_RST=""
+fi
+
 HAVE_ZPAQ=0; HAVE_XZ=0; HAVE_BZIP3=0
 
 usage() {
     cat <<'EOF'
 Usage: pack [options] <file|directory> [more...]
+       pack [options]
 
 Packs each target into an archive next to it, checks the archive by unpacking
 it again, then asks if you want the original deleted. It asks about anything
 you don't set with a flag.
+
+With no file or folder, it opens a screen with all the settings, where you
+type a number to change one. Options you give are already filled in.
 
   -m        smallest (zpaq), slow to pack and just as slow to unpack
   -f        fast (xz and bzip3, whichever comes out smaller)
@@ -87,6 +99,7 @@ you don't set with a flag.
   -h        this help
 
 Examples
+  pack
   pack ~/Projects/docs
   pack -f -i -A -k notes.txt
   pack -y -s 4G -o /mnt/usb ~/Videos/raw
@@ -209,6 +222,8 @@ parse_size() {
     printf '%s' "$unit"
 }
 
+valid_threads() { [[ $1 =~ ^0*[1-9][0-9]{0,3}$ ]]; }
+
 cores() {
     local n
     n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null) || n=1
@@ -307,6 +322,8 @@ can_fast() { [ "$HAVE_XZ" -eq 1 ] || [ "$HAVE_BZIP3" -eq 1 ]; }
 T_PATH=()     # real absolute path
 T_PARENT=(); T_NAME=()
 T_FILES=(); T_BYTES=(); T_ENTRIES=()
+T_LIST=()     # the list of its files and their sizes, in $SCRATCH
+LISTS=0       # how many of those were made so far
 
 # Anything mounted at or below a folder would be packed along with it, and
 # deleting the folder would reach into that disk
@@ -323,7 +340,7 @@ has_mount() {
 
 # add_target ARG: check it and add it to the T_ arrays
 add_target() {
-    local arg=$1 path parent name p n=${#T_PATH[@]} list home
+    local arg=$1 path parent name p list home
     while [ "${#arg}" -gt 1 ] && [ "${arg%/}" != "$arg" ]; do arg=${arg%/}; done
 
     if [ -L "$arg" ]; then err "'$arg' is a symlink, give the file or folder it leads to"; return 1; fi
@@ -352,7 +369,8 @@ add_target() {
     fi
 
     parent=$(dirname -- "$path"); name=$(basename -- "$path")
-    list="$SCRATCH/list.$n"
+    LISTS=$((LISTS + 1))
+    list="$SCRATCH/list.$LISTS"
 
     # Everything has to be readable before any work starts. find complains
     # about folders itself, files need a look each.
@@ -368,10 +386,19 @@ add_target() {
     # which does no harm.
     find "$path" -type f -exec wc -c {} + >"$list" || { err "can't read all of '$path'"; return 1; }
 
-    T_PATH+=("$path"); T_PARENT+=("$parent"); T_NAME+=("$name")
+    T_PATH+=("$path"); T_PARENT+=("$parent"); T_NAME+=("$name"); T_LIST+=("$list")
     T_BYTES+=("$(LC_ALL=C awk '/^ *[0-9]+ \// { s += $1 } END { printf "%.0f", s }' "$list")")
     T_FILES+=("$(count_entries "$path" -type f)")
     T_ENTRIES+=("$(count_entries "$path")")
+}
+
+# drop_target N: the ones after it move up
+drop_target() {
+    local i=$1
+    unset "T_PATH[i]" "T_PARENT[i]" "T_NAME[i]" "T_FILES[i]" "T_BYTES[i]" "T_ENTRIES[i]" "T_LIST[i]"
+    T_PATH=("${T_PATH[@]}"); T_PARENT=("${T_PARENT[@]}"); T_NAME=("${T_NAME[@]}")
+    T_FILES=("${T_FILES[@]}"); T_BYTES=("${T_BYTES[@]}"); T_ENTRIES=("${T_ENTRIES[@]}")
+    T_LIST=("${T_LIST[@]}")
 }
 
 # Counted by the NULs, so a line break in a name doesn't count twice
@@ -385,10 +412,19 @@ count_entries() {
 # padded to 512
 tar_bytes() { printf '%s' "$(( T_BYTES[$1] + T_ENTRIES[$1] * 1024 + 10240 ))"; }
 
-describe() {
-    local i=$1 files=""
-    if [ -d "${T_PATH[i]}" ]; then files="${T_FILES[i]} files, "; fi
-    info "${T_NAME[i]}: $files$(fmt_size "${T_BYTES[i]}")"
+# how_big N: "12 files, 3.1 MiB"
+how_big() {
+    if [ -d "${T_PATH[$1]}" ]; then
+        if [ "${T_FILES[$1]}" -eq 1 ]; then printf '1 file, '; else printf '%s files, ' "${T_FILES[$1]}"; fi
+    fi
+    fmt_size "${T_BYTES[$1]}"
+}
+describe() { info "${T_NAME[$1]}: $(how_big "$1")"; }
+
+total_bytes() {
+    local i n=0
+    for i in "${!T_PATH[@]}"; do n=$(( n + T_BYTES[i] )); done
+    printf '%s' "$n"
 }
 
 # ---------------------------------------------------------------------------
@@ -402,7 +438,7 @@ timed() {
 
 # take_sample N OUT: pieces from evenly spread places in target N's files
 take_sample() {
-    local i=$1 out=$2 list="$SCRATCH/list.$1" off len f
+    local i=$1 out=$2 list=${T_LIST[$1]} off len f
     : >"$out"
     LC_ALL=C awk -v total="${T_BYTES[i]}" -v pieces="$SAMPLE_PIECES" -v piece="$SAMPLE_PIECE" \
         -v whole="$SCRATCH/whole" -v part="$SCRATCH/part" '
@@ -482,30 +518,54 @@ estimate() {
     fi
 }
 
+# Takes a few seconds, so only when something that matters has changed
+EST_FOR=""
+work_out_estimates() {
+    local i key=$threads
+    for i in "${!T_PATH[@]}"; do key+=":${T_BYTES[i]}:${T_PATH[i]}"; done
+    [ "$key" != "$EST_FOR" ] || return 0
+    EST_MAX_BYTES=0; EST_FAST_BYTES=0; EST_MAX_SECS=0; EST_FAST_SECS=0
+    for i in "${!T_PATH[@]}"; do estimate "$i"; done
+    EST_FOR=$key
+}
+
+fast_tools() {
+    if [ "$HAVE_XZ" -eq 0 ]; then printf 'bzip3'
+    elif [ "$HAVE_BZIP3" -eq 0 ]; then printf 'xz'
+    else printf 'xz or bzip3'; fi
+}
+
+hardly_shrinks() {
+    local total
+    can_fast || return 1
+    total=$(total_bytes)
+    [ "$total" -gt "$MIB" ] && [ "$EST_FAST_BYTES" -gt "$(whole "$total * 0.95")" ]
+}
+readonly HARDLY_SHRINKS="This is mostly compressed already, so don't expect it to shrink much."
+
+# est_columns BYTES SECONDS: empty while there's nothing to pack yet
+est_columns() {
+    [ "${#T_PATH[@]}" -ne 0 ] || return 0
+    printf 'about %-10s  %-15s ' "$(fmt_size "$1")" "$(fmt_time "$2")"
+}
+
 show_estimates() {
-    local i total=0 fast_tools="xz or bzip3"
-    for i in "${!T_PATH[@]}"; do
-        estimate "$i"
-        total=$(( total + T_BYTES[i] ))
-    done
-    [ "$HAVE_XZ" -eq 1 ] || fast_tools="bzip3"
-    [ "$HAVE_BZIP3" -eq 1 ] || fast_tools="xz"
+    work_out_estimates
     printf '\n'
     if [ "$HAVE_ZPAQ" -eq 1 ]; then
-        printf '  1  smallest   %-12s about %-10s  %-15s slow to unpack too\n' \
-            zpaq "$(fmt_size "$EST_MAX_BYTES")" "$(fmt_time "$EST_MAX_SECS")"
+        printf '  1  smallest   %-12s %sslow to unpack too\n' \
+            zpaq "$(est_columns "$EST_MAX_BYTES" "$EST_MAX_SECS")"
     else
         printf '  1  smallest   zpaq         not installed: %s\n' "$(install_hint zpaq)"
     fi
     if can_fast; then
-        printf '  2  fast       %-12s about %-10s  %s\n' \
-            "$fast_tools" "$(fmt_size "$EST_FAST_BYTES")" "$(fmt_time "$EST_FAST_SECS")"
+        printf '  2  fast       %-12s %s\n' "$(fast_tools)" "$(est_columns "$EST_FAST_BYTES" "$EST_FAST_SECS")"
     else
         printf '  2  fast       not installed: %s\n' "$(install_hint 'xz bzip3')"
     fi
     printf '\n'
-    if [ "$total" -gt "$MIB" ] && [ "$EST_FAST_BYTES" -gt "$(whole "$total * 0.95")" ]; then
-        info "This is mostly compressed already, so don't expect it to shrink much."
+    if hardly_shrinks; then
+        info "$HARDLY_SHRINKS"
         printf '\n'
     fi
 }
@@ -520,8 +580,10 @@ need_fast() {
     can_fast || { err "fast needs xz or bzip3: $(install_hint 'xz bzip3')"; exit 1; }
 }
 
+# Fails if they'd rather not pick
 ask_mode() {
     local a d=1
+    [ "$mode" != fast ] || d=2
     if [ "$HAVE_ZPAQ" -eq 0 ] && ! can_fast; then need_fast; fi
     [ "$HAVE_ZPAQ" -eq 1 ] || d=2
     while true; do
@@ -531,8 +593,8 @@ ask_mode() {
                printf '  zpaq isn'\''t installed.\n' >&2 ;;
             2) can_fast && { mode=fast; return; }
                printf '  Neither xz nor bzip3 is installed.\n' >&2 ;;
-            q|Q) exit 1 ;;
-            *) printf '  Please enter 1 or 2, or q to quit.\n' >&2 ;;
+            q|Q) return 1 ;;
+            *) printf '  Please enter 1 or 2, or q to leave.\n' >&2 ;;
         esac
     done
 }
@@ -567,7 +629,7 @@ ask_everything() {
     case $mode in
         max)  need_zpaq ;;
         fast) need_fast ;;
-        *)    show_estimates; ask_mode ;;
+        *)    show_estimates; ask_mode || exit 1 ;;
     esac
     [ -n "$inner" ] || inner=$(ask_yn "Put checksums of the files inside the archive?" 1)
     [ -n "$outer" ] || outer=$(ask_yn "Write a checksum of the archive itself?" 1)
@@ -895,6 +957,272 @@ delete_originals() {
 }
 
 # ---------------------------------------------------------------------------
+# The settings screen, for pack with nothing to pack given
+# ---------------------------------------------------------------------------
+MENU_MSG=""
+
+rule() { printf '%s\n' "------------------------------------------------------------------------"; }
+menu_head() { printf ' %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
+menu_item() { printf '  %s%2d%s  %-16s  %s\n' "$C_CYN" "$1" "$C_RST" "$2" "$3"; }
+yes_no() { if [ "$1" -eq 1 ]; then printf yes; else printf no; fi; }
+
+desc_targets() {
+    case ${#T_PATH[@]} in
+        0) printf '%s(not set)%s' "$C_RED" "$C_RST" ;;
+        1) printf '%s (%s)' "${T_PATH[0]}" "$(how_big 0)" ;;
+        *) printf '%s of them, %s' "${#T_PATH[@]}" "$(fmt_size "$(total_bytes)")" ;;
+    esac
+}
+
+desc_mode() {
+    local name bytes secs
+    if [ "$mode" = max ]; then
+        name="smallest (zpaq)"; bytes=$EST_MAX_BYTES; secs=$EST_MAX_SECS
+        if [ "$HAVE_ZPAQ" -eq 0 ]; then printf '%s%s, not installed%s' "$C_RED" "$name" "$C_RST"; return; fi
+    else
+        name="fast ($(fast_tools))"; bytes=$EST_FAST_BYTES; secs=$EST_FAST_SECS
+        if ! can_fast; then printf '%s%s, not installed%s' "$C_RED" "$name" "$C_RST"; return; fi
+    fi
+    printf '%s' "$name"
+    [ "${#T_PATH[@]}" -eq 0 ] || printf ', about %s, %s' "$(fmt_size "$bytes")" "$(fmt_time "$secs")"
+}
+
+desc_threads() {
+    if [ "$threads" -gt 0 ]; then printf '%s' "$threads"
+    elif [ "$mode" = max ]; then printf 'every core there'\''s RAM for (%s)' "$(fit_threads "$ZPAQ_THREAD_MIB")"
+    else printf 'every core there'\''s RAM for (%s)' "$(fit_threads "$XZ_THREAD_MIB")"; fi
+}
+
+desc_delete() {
+    case $del in
+        1) printf '%sdelete it once the archive is checked%s' "$C_YEL" "$C_RST" ;;
+        0) printf 'keep it' ;;
+        *) printf 'ask once the archive is checked' ;;
+    esac
+}
+
+draw_menu() {
+    local i encrypted=no split=no dry_text=off
+    [ "$encrypt" -eq 0 ] || encrypted="yes, asks for a password when you start"
+    [ "$split_bytes" -eq 0 ] || split="into parts of $(fmt_size "$split_bytes")"
+    [ "$dry" -eq 0 ] || dry_text="${C_YEL}ON${C_RST}"
+    printf '\e[H\e[2J'
+    printf '%spack%s\n' "$C_BLD" "$C_RST"
+    rule
+    menu_head "What to pack"
+    menu_item 1 "Files, folders" "$(desc_targets)"
+    if [ "${#T_PATH[@]}" -gt 1 ]; then
+        for i in "${!T_PATH[@]}"; do
+            if [ "$i" -eq 5 ]; then printf '%24sand %s more\n' "" "$(( ${#T_PATH[@]} - 5 ))"; break; fi
+            printf '%24s%s (%s)\n' "" "${T_PATH[i]}" "$(how_big "$i")"
+        done
+    fi
+    menu_head "How to pack it"
+    menu_item 2 "Compression"      "$(desc_mode)"
+    menu_item 3 "Threads"          "$(desc_threads)"
+    menu_item 4 "Encrypt"          "$encrypted"
+    menu_item 5 "Split"            "$split"
+    menu_head "Checksums"
+    menu_item 6 "Of the files"     "$(yes_no "$inner")$([ "$inner" -eq 0 ] || printf ', inside the archive')"
+    menu_item 7 "Of the archive"   "$(yes_no "$outer")$([ "$outer" -eq 0 ] || printf ', in a .sha256 file next to it')"
+    menu_head "Where things go"
+    menu_item 8 "Archive"          "${outdir:-next to the original}"
+    menu_item 9 "Original"         "$(desc_delete)"
+    menu_head "Other"
+    menu_item 10 "Tool output"     "$(if [ "$verbose" -eq 1 ]; then printf shown; else printf 'hidden, unless something fails'; fi)"
+    rule
+    printf '  %sEnter%s start   %s1-10%s change   %sn%s dry run: %s   %sq%s quit\n' \
+        "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$dry_text" "$C_BLD" "$C_RST"
+    if [ -n "$MENU_MSG" ]; then printf '\n%s\n' "$MENU_MSG"; MENU_MSG=""; fi
+}
+
+# A path the way it gets typed, or dropped onto the terminal, which puts
+# quotes or backslashes around spaces
+typed_path() {
+    local p=$1
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+        # shellcheck disable=SC2088  # a tilde that was typed
+        case $p in
+            \'*\') p=${p#\'}; p=${p%\'}; p=${p//"'\\''"/"'"} ;;
+            \"*\") p=${p#\"}; p=${p%\"} ;;
+            "~"|"~/"*) p=$HOME${p#"~"} ;;
+        esac
+    fi
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+        case $p in *\\*) if [ -e "${p//\\/}" ]; then p=${p//\\/}; fi ;; esac
+    fi
+    printf '%s' "$p"
+}
+
+# What the last check complained about, as a list
+complaints() { sed 's/^pack: //; s/^/  - /' "$SCRATCH/complaints"; }
+
+edit_targets() {
+    local v i prompt
+    while true; do
+        printf '\n'
+        prompt="  File or folder to pack: "
+        if [ "${#T_PATH[@]}" -ne 0 ]; then
+            for i in "${!T_PATH[@]}"; do
+                printf '  %s%2d%s  %s (%s)\n' "$C_CYN" "$((i + 1))" "$C_RST" "${T_PATH[i]}" "$(how_big "$i")"
+            done
+            prompt="  Another one, a number to take it off, or Enter when done: "
+        fi
+        read -e -r -p "$prompt" v || return 0
+        [ -n "$v" ] || return 0
+        # ${#v} keeps a long row of digits out of the arithmetic
+        if [[ $v =~ ^[0-9]+$ ]] && [ "${#v}" -le 4 ] && [ "$((10#$v))" -ge 1 ] && [ "$((10#$v))" -le "${#T_PATH[@]}" ]; then
+            drop_target "$((10#$v - 1))"
+        elif ! add_target "$(typed_path "$v")" 2>"$SCRATCH/complaints"; then
+            complaints
+        fi
+    done
+}
+
+edit_mode() {
+    show_estimates
+    ask_mode || true
+}
+
+edit_threads() {
+    local v cur=""
+    [ "$threads" -eq 0 ] || cur=$threads
+    while true; do
+        read -e -r -p "  Threads (empty for every core there's RAM for): " -i "$cur" v || return 0
+        if [ -z "$v" ]; then threads=0; return; fi
+        if valid_threads "$v"; then threads=$((10#$v)); return; fi
+        printf '  Please enter a whole number of 1 or more.\n'
+    done
+}
+
+edit_encrypt() {
+    if [ "$encrypt" -eq 1 ]; then encrypt=0
+    elif have gpg; then encrypt=1; MENU_MSG="A lost password means a lost archive."
+    else MENU_MSG="Encrypting needs gpg, and it isn't installed."; fi
+}
+
+edit_split() {
+    local v n
+    if ! have split; then MENU_MSG="Splitting needs the split command, and it isn't installed."; return; fi
+    while true; do
+        read -e -r -p "  Size of a part, like 700MB or 4G (empty for no splitting): " -i "$split_text" v || return 0
+        if [ -z "$v" ]; then split_bytes=0; split_text=""; return; fi
+        if n=$(parse_size "$v"); then split_bytes=$n; split_text=$v; return; fi
+        printf '  Please enter a size like 700MB, 4G or 4. A plain number is GiB.\n'
+    done
+}
+
+edit_outdir() {
+    local v p parent
+    while true; do
+        read -e -r -p "  Folder for the archive (empty for next to the original): " -i "$outdir" v || return 0
+        if [ -z "$v" ]; then outdir=""; return; fi
+        v=$(typed_path "$v")
+        if [ -d "$v" ]; then
+            v=$(cd -- "$v" && pwd -P) || continue
+        elif [ -e "$v" ] || [ -L "$v" ]; then
+            printf "  '%s' isn't a folder.\n" "$v"; continue
+        else
+            parent=$(cd -- "$(dirname -- "$v")" 2>/dev/null && pwd -P) \
+                || { printf "  The folder '%s' would go in doesn't exist.\n" "$v"; continue; }
+            v="${parent%/}/$(basename -- "$v")"
+        fi
+        # Before creating anything, since that would change what gets packed
+        for p in "${T_PATH[@]}"; do
+            case "$v/" in "$p"/*) MENU_MSG="The archive of '$p' can't go inside it."; return ;; esac
+        done
+        if [ ! -d "$v" ]; then
+            [ "$(ask_yn "  '$v' doesn't exist. Create it?" 0)" -eq 1 ] || continue
+            mkdir -- "$v" || continue
+        fi
+        outdir=$v
+        return
+    done
+}
+
+edit_delete() {
+    local a d=1
+    case $del in 1) d=2 ;; 0) d=3 ;; esac
+    printf '\n  1  ask once the archive is checked\n  2  delete it once the archive is checked, without asking\n  3  keep it\n\n'
+    a=$(ask "What about the original? [$d]: ")
+    case ${a:-$d} in
+        1) del="" ;;
+        2) del=1 ;;
+        3) del=0 ;;
+        *) MENU_MSG="Unknown choice '$a', nothing changed." ;;
+    esac
+}
+
+edit_item() {
+    case $1 in
+        1)  edit_targets ;;
+        2)  edit_mode ;;
+        3)  edit_threads ;;
+        4)  edit_encrypt ;;
+        5)  edit_split ;;
+        6)  inner=$((1 - inner)) ;;
+        7)  outer=$((1 - outer)) ;;
+        8)  edit_outdir ;;
+        9)  edit_delete ;;
+        10) verbose=$((1 - verbose)) ;;
+        *)  MENU_MSG="Unknown choice '$1'." ;;
+    esac
+}
+
+# Puts every reason not to start in MENU_MSG. The screen can stay open for
+# hours, so everything gets a fresh look first.
+can_start() {
+    local p paths=("${T_PATH[@]}") why=""
+    T_PATH=(); T_PARENT=(); T_NAME=(); T_FILES=(); T_BYTES=(); T_ENTRIES=(); T_LIST=()
+    if [ "${#paths[@]}" -eq 0 ]; then why+=$'\n'"  - there's nothing to pack yet, type 1 to pick something"; fi
+    for p in "${paths[@]}"; do
+        add_target "$p" 2>"$SCRATCH/complaints" || why+=$'\n'"$(complaints), so it's off the list"
+    done
+    if [ "$mode" = max ] && [ "$HAVE_ZPAQ" -eq 0 ]; then
+        why+=$'\n'"  - smallest needs zpaq: $(install_hint zpaq). Or type 2 and pick fast."
+    elif [ "$mode" = fast ] && ! can_fast; then
+        why+=$'\n'"  - fast needs xz or bzip3: $(install_hint 'xz bzip3'). Or type 2 and pick smallest."
+    fi
+    [ -n "$why" ] || return 0
+    MENU_MSG="${C_RED}Can't start yet:${C_RST}$why"
+    return 1
+}
+
+run_menu() {
+    local choice was=""
+    # Everything needs an answer here, since the screen shows them all
+    if [ -z "$mode" ]; then
+        mode=max
+        if [ "$HAVE_ZPAQ" -eq 0 ] && can_fast; then mode=fast; fi
+    fi
+    inner=${inner:-1}; outer=${outer:-1}
+    if [ "$assume_yes" -eq 1 ]; then del=${del:-0}; fi
+    while true; do
+        if [ "${#T_PATH[@]}" -ne 0 ]; then
+            printf 'Working out sizes and times...\n'
+            work_out_estimates
+            # Once per set of files, not under every screen
+            if [ "$EST_FOR" != "$was" ] && [ -z "$MENU_MSG" ] && hardly_shrinks; then MENU_MSG=$HARDLY_SHRINKS; fi
+            was=$EST_FOR
+        fi
+        draw_menu
+        read -r -p "> " choice || { printf '\n'; exit 0; }
+        case ${choice,,} in
+            "") can_start || continue
+                if [ "$del" = 1 ] && [ "$dry" -eq 0 ]; then
+                    [ "$(ask_yn "Delete the original without asking, once the archive is checked? This can't be undone." 0)" -eq 1 ] || continue
+                fi
+                printf '\n'
+                return 0 ;;
+            n)  dry=$((1 - dry)) ;;
+            q)  exit 0 ;;
+            *)  if [[ $choice =~ ^[0-9]{1,4}$ ]]; then edit_item "$((10#$choice))"
+                else MENU_MSG="Unknown choice '$choice'."; fi ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
 parse_args() {
     local opt
     while getopts ':mfiIaADkes:o:t:ynvh-:' opt; do
@@ -904,9 +1232,10 @@ parse_args() {
             a) outer=1 ;;      A) outer=0 ;;
             D) del=1 ;;        k) del=0 ;;
             e) encrypt=1 ;;
-            s) split_bytes=$(parse_size "$OPTARG") || usage_error "-s needs a size like 700MB, 4G or 4" ;;
+            s) split_bytes=$(parse_size "$OPTARG") || usage_error "-s needs a size like 700MB, 4G or 4"
+               split_text=$OPTARG ;;
             o) outdir=$(cd -- "$OPTARG" 2>/dev/null && pwd -P) || usage_error "-o: '$OPTARG' isn't a folder" ;;
-            t) [[ $OPTARG =~ ^0*[1-9][0-9]{0,3}$ ]] || usage_error "-t needs a whole number of 1 or more"
+            t) valid_threads "$OPTARG" || usage_error "-t needs a whole number of 1 or more"
                threads=$((10#$OPTARG)) ;;
             y) assume_yes=1 ;;
             n) dry=1 ;;
@@ -921,7 +1250,8 @@ parse_args() {
         esac
     done
     TARGETS=("${@:OPTIND}")
-    if [ "${#TARGETS[@]}" -eq 0 ]; then usage >&2; exit 2; fi
+    # The settings screen needs a terminal on both ends
+    if [ "${#TARGETS[@]}" -eq 0 ] && ! { [ -t 0 ] && [ -t 1 ]; }; then usage >&2; exit 2; fi
 }
 
 TARGETS=()
@@ -932,8 +1262,10 @@ main() {
     find_tools
     SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/pack.XXXXXX")
 
+    [ "${#TARGETS[@]}" -ne 0 ] || run_menu
+
     # All of them before any work, so a typo in the last one shows up now and
-    # not in an hour
+    # not in an hour. The screen has already done this for what was picked there.
     for t in "${TARGETS[@]}"; do
         add_target "$t" || rc=1
     done

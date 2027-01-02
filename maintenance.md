@@ -46,7 +46,7 @@ Tests. CI runs 2 to 10.5 on every push to main and every pull request, so a gree
 9. tmphost: `bash tests/tmphost_test.sh`. It should end with `0 failed`. It works on a copy of the script pointed at a hosts file in a temp folder, so your real one isn't touched. It needs `script` (util-linux) for the part that waits for Enter and skips that without it.
 10. AppImageContain: `bash tests/appimage_contain_test.sh`. It should end with `0 failed`. It makes its own throwaway home, so your real containers aren't touched. It needs `bwrap`, `mksquashfs` and `unsquashfs` for the sandbox half and `dbus-daemon`, `dbus-send` and `xdg-dbus-proxy` for the D-Bus part; without them it says `skip` for those parts.
 
-10.5. pack and unpack: `bash tests/pack_test.sh`. It should end with `0 failed`. It packs and unpacks real files in a temp folder, in every mode, and stops, breaks and changes things along the way. It needs `zpaq`, `xz`, `bzip3`, `gpg` and `script`, and skips the parts whose tools you don't have.
+10.5. pack and unpack: `bash tests/pack_test.sh`. It should end with `0 failed`. It packs and unpacks real files in a temp folder, in every mode, goes through every item of the settings screen, and stops, breaks and changes things along the way. It needs `zpaq`, `xz`, `bzip3`, `gpg` and `script`, and skips the parts whose tools you don't have.
 
 In CI, `PK_REQUIRE=1`, `MT_REQUIRE=1`, `ST_REQUIRE=1`, `TH_REQUIRE=1` and `AIC_REQUIRE_SANDBOX=1` turn those skips into failures.
 
@@ -64,7 +64,7 @@ By hand, for what the tests can't see:
 18. tmphost's browser mode, on a desktop: `bash tmphost.sh -b example.com 127.0.0.1`. A window should open and fail to connect.
 19. AppImageContain, with a real game container. Picture and sound should come up, and a controller should work with `profile=gaming`. With `dbus=on`, the screen shouldn't dim during a long stretch of controller-only play. `-m` should put it in the applications menu with its icon, and it should launch from there.
 20. pw_manager's screens, which the tests don't cover: make a throwaway vault in a temp directory, add an entry, save, reopen it, export to CSV and import that CSV into a second vault. The entry should be there each time. That covers every gpg and tar path in it.
-20.5. Pack a folder of a few GB with `bash pack.sh`, pick 1, keep the original, and compare the time with the estimate. Move the original aside, run `bash unpack.sh` on the archive, then `diff -r` the two. It should print nothing. If the estimate is far off, change the factors in `estimate` in `pack.sh`.
+20.5. Run `bash pack.sh` with nothing after it, type 1 and pick a folder of a few GB, set 9 to keep the original, press Enter, and compare the time with the estimate. Move the original aside, run `bash unpack.sh` on the archive, then `diff -r` the two. It should print nothing. If the estimate is far off, change the factors in `estimate` in `pack.sh`.
 21. Run `sudo bash system_update.sh` on one machine, since package manager flags drift. It should finish without an error.
 22. Clear out old ffmpeg images: `podman image prune -f`. Each `media_transcode_podman` run pulls the image, and old layers pile up.
 23. Change the "Last checked" date at the top.
