@@ -27,7 +27,7 @@ set -euo pipefail
 # An exported CDPATH can send cd to a different folder of the same name
 unset CDPATH
 
-readonly VERSION="18"
+readonly VERSION="19"
 readonly PROG=${0##*/}
 
 if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
@@ -143,7 +143,7 @@ LOCK_FD=""; LOCK_FILE=""
 
 # --- Probe results / messages ---
 PR_SI=""; PR_VIDX=""; PR_VCODEC=""; PR_W=""; PR_H=""; PR_PIXFMT=""
-PR_TRC=""; PR_PRIM=""; PR_SPACE=""; PR_RANGE=""; PR_HDR=""; PR_MARKER=""; PR_DUR_US=0
+PR_TRC=""; PR_PRIM=""; PR_SPACE=""; PR_RANGE=""; PR_HDR=""; PR_MARKER=""; PR_DUR_US=0; PR_FPS=""
 # PR_KIND: pq | hlg | dv-rpu (Dolby Vision with no HDR10/HLG base layer) |
 # gamut (BT.2020 SDR) | unsure (BT.2020 with no transfer tag) | empty for SDR
 PR_KIND=""
@@ -1760,7 +1760,7 @@ probe_file() {
     P=()
     PR_SI=""; PR_VIDX=""; PR_VCODEC=""; PR_W=""; PR_H=""; PR_PIXFMT=""
     PR_TRC=""; PR_PRIM=""; PR_SPACE=""; PR_RANGE=""; PR_HDR=""; PR_MARKER=""; PR_DUR_US=0
-    PR_KIND=""
+    PR_KIND=""; PR_FPS=""
     out=$("${FFPROBE[@]}" -v error -analyzeduration 100M -probesize 100M \
           -show_streams -show_format -of flat -i "$f" 2>/dev/null) || return 1
     [ -n "$out" ] || return 1
@@ -1791,6 +1791,7 @@ probe_file() {
     PR_W=${P[$s.width]:-}
     PR_H=${P[$s.height]:-}
     PR_PIXFMT=${P[$s.pix_fmt]:-}
+    PR_FPS=${P[$s.avg_frame_rate]:-}
     PR_TRC=${P[$s.color_transfer]:-}
     PR_PRIM=${P[$s.color_primaries]:-}
     PR_SPACE=${P[$s.color_space]:-}
@@ -2112,7 +2113,7 @@ run_encode() {
     ENC_DIR=$(mktemp -d "${TMPDIR:-/tmp}/media_transcode.XXXXXX") || die "Could not make a temp dir."
     fifo="$ENC_DIR/progress"
     mkfifo -- "$fifo" || die "Could not make a FIFO in $ENC_DIR."
-    progress_meter "$PR_DUR_US" "$limit" < "$fifo" &
+    progress_meter "$PR_DUR_US" "$limit" "$PR_FPS" < "$fifo" &
     pm_pid=$!
     "$@" 2>>"$log" > "$fifo" &
     ENC_PID=$!
@@ -2154,17 +2155,30 @@ on_usr2() {
     [ -z "$ENC_PID" ] || kill -TERM "$ENC_PID" 2>/dev/null || true
 }
 
-# Arguments: duration in microseconds, and the give-up size in bytes (0 =
-# none). At 10% and 25% of the way through it projects the final size, and
-# if that reaches the give-up size it tells the script with SIGUSR2.
+# Arguments: duration in microseconds, the give-up size in bytes (0 = none),
+# and the video's frame rate, like 24000/1001. At 10% and 25% of the way
+# through it projects the final size, and if that reaches the give-up size it
+# tells the script with SIGUSR2.
+#
+# ffmpeg 7 and 8 report the time of the track that's furthest behind. With a
+# subtitle track that only has a few lines, that's the time of its last line,
+# and the projection comes out several times too big. So once 250 frames go by
+# without the time moving, the position comes from the frame count instead.
+# In ffmpeg 6 and 9 the time keeps moving, so they never get there.
 progress_meter() {
     local dur_us=${1:-0} limit=${2:-0} key val out_us=0 speed="" size=0 sp=0 pm=0 bucket=-1
     local tty=0 eta est line checked=0 cp
+    local frames=0 fps_n=0 fps_d=1 last_us=0 moved_at=0 stuck=0 pos_us=0 by_frames=0 t0=$SECONDS t stop_at=$limit
     [ -t 1 ] && tty=1
+    if [[ ${3:-} =~ ^([0-9]+)/([0-9]+)$ ]]; then
+        fps_n=$(( 10#${BASH_REMATCH[1]} )); fps_d=$(( 10#${BASH_REMATCH[2]} ))
+        [ "$fps_d" -gt 0 ] || fps_n=0
+    fi
     while IFS='=' read -r key val; do
         case $key in
             out_time_us) [[ $val =~ ^[0-9]+$ ]] && out_us=$val ;;
             total_size)  [[ $val =~ ^[0-9]+$ ]] && size=$val ;;
+            frame)       [[ $val =~ ^[0-9]+$ ]] && frames=$val ;;
             speed)       speed=${val//[[:space:]x]/} ;;
             progress)
                 sp=0
@@ -2172,29 +2186,46 @@ progress_meter() {
                     local fr="${BASH_REMATCH[3]}00"
                     sp=$(( 10#${BASH_REMATCH[1]} * 100 + 10#${fr:0:2} ))
                 fi
-                line="  $(fmt_hms $(( out_us / 1000000 )))"
+                pos_us=$out_us
+                if [ "$out_us" -ne "$last_us" ]; then
+                    last_us=$out_us; moved_at=$frames
+                elif [ "$stuck" -eq 0 ] && [ "$(( frames - moved_at ))" -ge 250 ]; then
+                    stuck=1
+                    # Film can be flagged as 30 fps, which makes the projection
+                    # a quarter too big. Without a frame rate there's none at
+                    # all, and only the size cap on ffmpeg is left.
+                    if [ "$fps_n" -gt 0 ]; then stop_at=$(( limit * 5 / 4 )); else limit=0; fi
+                fi
+                if [ "$stuck" -ne 0 ] && [ "$fps_n" -gt 0 ]; then
+                    by_frames=$(( frames * 1000000 * fps_d / fps_n ))
+                    [ "$by_frames" -le "$pos_us" ] || pos_us=$by_frames
+                    # ffmpeg works its speed out from the same time
+                    t=$(( SECONDS - t0 )); sp=0
+                    [ "$t" -eq 0 ] || sp=$(( pos_us / (t * 10000) ))
+                fi
+                line="  $(fmt_hms $(( pos_us / 1000000 )))"
                 if [ "$dur_us" -gt 0 ]; then
-                    pm=$(( out_us * 1000 / dur_us )); [ "$pm" -gt 1000 ] && pm=1000
+                    pm=$(( pos_us * 1000 / dur_us )); [ "$pm" -gt 1000 ] && pm=1000
                     line=$(printf '  %3d.%d%%  %s / %s' $(( pm / 10 )) $(( pm % 10 )) \
-                           "$(fmt_hms $(( out_us / 1000000 )))" "$(fmt_hms $(( dur_us / 1000000 )))")
+                           "$(fmt_hms $(( pos_us / 1000000 )))" "$(fmt_hms $(( dur_us / 1000000 )))")
                 fi
                 [ "$sp" -gt 0 ] && line+=$(printf '  %d.%02dx' $(( sp / 100 )) $(( sp % 100 )))
-                if [ "$sp" -gt 0 ] && [ "$dur_us" -gt "$out_us" ]; then
-                    eta=$(( (dur_us - out_us) / (sp * 10000) ))
+                if [ "$sp" -gt 0 ] && [ "$dur_us" -gt "$pos_us" ]; then
+                    eta=$(( (dur_us - pos_us) / (sp * 10000) ))
                     line+="  ETA $(fmt_hms "$eta")"
                 fi
                 # Encoder lookahead and muxer buffering make early numbers meaningless
-                if [ "$pm" -ge 50 ] && [ "$out_us" -ge 120000000 ] && [ "$size" -gt 0 ]; then
+                if [ "$pm" -ge 50 ] && [ "$pos_us" -ge 120000000 ] && [ "$size" -gt 0 ]; then
                     est=$(( size * 1000 / pm ))
                     line+="  ~$(fmt_size "$est") final"
                 fi
                 # Check once at 10% and once at 25%, with at least a minute in
                 for cp in 100 250; do
                     if [ "$limit" -gt 0 ] && [ "$checked" -lt "$cp" ] && [ "$pm" -ge "$cp" ] \
-                       && [ "$out_us" -ge 60000000 ] && [ "$size" -gt 0 ]; then
+                       && [ "$pos_us" -ge 60000000 ] && [ "$size" -gt 0 ]; then
                         checked=$cp
                         est=$(( size * 1000 / pm ))
-                        if [ "$est" -ge "$limit" ]; then
+                        if [ "$est" -ge "$stop_at" ]; then
                             [ "$tty" -ne 0 ] && printf '\r\e[K%s\n' "$line"
                             printf '  At %d%% it is on track for about %s, past the give-up size of %s. Stopping.\n' \
                                 $(( cp / 10 )) "$(fmt_size "$est")" "$(fmt_size "$limit")"
